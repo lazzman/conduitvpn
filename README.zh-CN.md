@@ -214,7 +214,7 @@ VPNGATE_API_URL=https://<password>@vpngate-proxy.example.workers.dev/api/iphone/
 | 端点 | 方法 | 用途 |
 | --- | --- | --- |
 | `/api/state` | `GET` | 当前网关状态 |
-| `/api/nodes` | `GET` | 脱敏节点列表 |
+| `/api/nodes` | `GET` | 脱敏节点列表（含 IP 纯净度 `purity`） |
 | `/api/route` | `GET`、`PUT` | 读取或设置自动、国家地区、固定节点路由 |
 | `/api/blacklist` | `GET` | 黑名单节点 |
 | `/api/logs`、`/api/logs/stream` | `GET`、`GET` SSE | 最近日志和实时日志流 |
@@ -253,6 +253,7 @@ GitHub Actions 拆成两个 workflow：`build.yml` 在 Linux 和 macOS 上执行
 ## 已知边界
 
 - 黑名单不会自动过期，重启后仍然生效。
+- 纯净度查询使用 ip-api.com 免费接口（45 次/分钟，仅 HTTP）。成功结果缓存 24 小时。遇到 429 时按响应头 X-Ttl 等待后继续查询，不写入失败缓存；网络或解析失败才缓存 30 分钟。
 - 固定节点持续不可用时会一直重试，这是既定语义。
 - 上游代理可用性取决于其来源 IP 白名单策略。
 - 订阅只会在启动时拉取一次。

@@ -1,0 +1,16 @@
+{
+  "status": "success",
+  "country": "United States",
+  "countryCode": "US",
+  "regionName": "California",
+  "city": "San Jose",
+  "zip": "95119",
+  "isp": "Oracle Corporation",
+  "org": "Oracle Cloud Infrastructure (us-sanjose-1)",
+  "as": "AS31898 Oracle Corporation",
+  "asname": "ORACLE-BMC-31898",
+  "mobile": false,
+  "proxy": false,
+  "hosting": true,
+  "query": "146.235.204.193"
+}

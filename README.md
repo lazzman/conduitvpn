@@ -214,7 +214,7 @@ VPNGATE_API_URL=https://<password>@vpngate-proxy.example.workers.dev/api/iphone/
 | Endpoint | Method | Purpose |
 | --- | --- | --- |
 | `/api/state` | `GET` | Current gateway state |
-| `/api/nodes` | `GET` | Sanitized node list |
+| `/api/nodes` | `GET` | Sanitized node list with IP purity (`purity`) |
 | `/api/route` | `GET`, `PUT` | Read or set automatic, country, or fixed-node routing |
 | `/api/blacklist` | `GET` | Blacklisted nodes |
 | `/api/logs`, `/api/logs/stream` | `GET`, `GET` SSE | Recent logs and live log stream |
@@ -253,6 +253,7 @@ GitHub Actions is split into two workflows. `build.yml` runs vet and tests on Li
 ## Known Limits
 
 - Blacklisted nodes do not expire automatically and remain blacklisted after restart.
+- IP purity lookups use the free ip-api.com endpoint (45 requests/minute, HTTP only). Successful results expire after 24 hours. HTTP 429 waits for the X-Ttl header and is not cached; other lookup failures expire after 30 minutes.
 - A fixed node that remains unavailable is retried indefinitely, by design.
 - Upstream availability depends on the source IP policy of that upstream.
 - Subscriptions are fetched only once during startup.

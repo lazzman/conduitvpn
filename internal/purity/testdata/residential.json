@@ -1,0 +1,16 @@
+{
+  "status": "success",
+  "country": "China",
+  "countryCode": "CN",
+  "regionName": "Anhui",
+  "city": "Hefei",
+  "zip": "230000",
+  "isp": "Chinanet",
+  "org": "Chinanet AH",
+  "as": "AS4134 CHINANET BACKBONE",
+  "asname": "CHINANET-BACKBONE",
+  "mobile": false,
+  "proxy": false,
+  "hosting": false,
+  "query": "36.57.106.193"
+}
