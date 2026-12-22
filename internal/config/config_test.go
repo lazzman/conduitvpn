@@ -1,6 +1,9 @@
 package config
 
-import "testing"
+import (
+	"testing"
+	"time"
+)
 
 func TestValidateSecurityBoundaries(t *testing.T) {
 	base := Config{
@@ -81,6 +84,44 @@ func TestDataDirDefaultsByNetworkMode(t *testing.T) {
 	t.Setenv("CONDUIT_DATA_DIR", "/tmp/conduitvpn-custom")
 	if got := Load().DataDir; got != "/tmp/conduitvpn-custom" {
 		t.Fatalf("explicit data dir = %q", got)
+	}
+}
+
+func TestNodeHistoryTTLConfig(t *testing.T) {
+	t.Setenv("NODE_HISTORY_TTL_SECONDS", "")
+	if got := Load().NodeHistoryTTL; got != DefaultNodeHistoryTTL {
+		t.Fatalf("default NodeHistoryTTL = %v, want %v", got, DefaultNodeHistoryTTL)
+	}
+	t.Setenv("NODE_HISTORY_TTL_SECONDS", "3600")
+	if got := Load().NodeHistoryTTL; got != time.Hour {
+		t.Fatalf("custom NodeHistoryTTL = %v, want 1h", got)
+	}
+	t.Setenv("NODE_HISTORY_TTL_SECONDS", "0")
+	if got := Load().NodeHistoryTTL; got >= 0 {
+		t.Fatalf("disabled NodeHistoryTTL = %v, want < 0", got)
+	}
+	t.Setenv("NODE_HISTORY_TTL_SECONDS", "10000000000")
+	if got := Load().NodeHistoryTTL; got != maxDuration {
+		t.Fatalf("overflow NodeHistoryTTL = %v, want %v", got, maxDuration)
+	}
+}
+
+func TestBuiltinMirrorsConfig(t *testing.T) {
+	t.Setenv("VPNGATE_BUILTIN_MIRRORS", "")
+	if !Load().BuiltinMirrors {
+		t.Fatal("BuiltinMirrors should default to true")
+	}
+	for _, off := range []string{"0", "false", "FALSE", "off", "no"} {
+		t.Setenv("VPNGATE_BUILTIN_MIRRORS", off)
+		if Load().BuiltinMirrors {
+			t.Fatalf("VPNGATE_BUILTIN_MIRRORS=%q should disable BuiltinMirrors", off)
+		}
+	}
+	for _, on := range []string{"1", "true", "YES", "on", "invalid"} {
+		t.Setenv("VPNGATE_BUILTIN_MIRRORS", on)
+		if !Load().BuiltinMirrors {
+			t.Fatalf("VPNGATE_BUILTIN_MIRRORS=%q should enable BuiltinMirrors", on)
+		}
 	}
 }
 

@@ -4,18 +4,27 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"conduitvpn/internal/benchmark"
+	"conduitvpn/internal/config"
 	"conduitvpn/internal/logx"
 	"conduitvpn/internal/node"
 	"conduitvpn/internal/state"
 	"conduitvpn/internal/vpngate"
 )
 
-const mirrorAPIPath = "/api/iphone/"
+const (
+	mirrorAPIPath             = "/api/iphone/"
+	maxSourceFetchConcurrency = 10
+	officialMirrorCacheTTL    = 30 * time.Minute
+	officialMirrorRetryDelay  = 5 * time.Minute
+	officialMirrorFetchMax    = 8 * time.Second
+	builtinSourceFetchMax     = 12 * time.Second
+)
 
 type VPNGateSourceAttempt struct {
 	URL        string `json:"url"`
@@ -278,8 +287,9 @@ func mirrorEndpoint(source string) string {
 }
 
 type sourceEndpoint struct {
-	URL    string
-	Origin string
+	URL     string
+	Origin  string
+	Builtin bool
 }
 
 func (m *Manager) sourceList() []sourceEndpoint {
@@ -291,15 +301,114 @@ func (m *Manager) sourceList() []sourceEndpoint {
 
 func buildSourceList(officialURL string, mirrors []string) []sourceEndpoint {
 	sources := make([]sourceEndpoint, 0, len(mirrors)+1)
-	sources = append(sources, sourceEndpoint{URL: officialURL})
+	seen := make(map[string]struct{}, len(mirrors)+1)
+	if officialURL != "" {
+		sources = append(sources, sourceEndpoint{URL: officialURL})
+		seen[officialURL] = struct{}{}
+	}
 	for _, mirror := range mirrors {
 		origin, err := vpngate.MirrorSourceOrigin(mirror)
 		if err != nil {
 			continue
 		}
-		sources = append(sources, sourceEndpoint{URL: mirrorEndpoint(mirror), Origin: origin})
+		endpoint := mirrorEndpoint(mirror)
+		if _, dup := seen[endpoint]; dup {
+			continue
+		}
+		seen[endpoint] = struct{}{}
+		sources = append(sources, sourceEndpoint{URL: endpoint, Origin: origin})
 	}
 	return sources
+}
+
+func appendBuiltinSources(sources []sourceEndpoint, discoveredMirrors, builtinCSVURLs []string) []sourceEndpoint {
+	seen := make(map[string]struct{}, len(sources)+len(discoveredMirrors)+len(builtinCSVURLs))
+	for _, s := range sources {
+		seen[redactSourceURL(s.URL)] = struct{}{}
+	}
+	for _, mirror := range discoveredMirrors {
+		origin, err := vpngate.MirrorSourceOrigin(mirror)
+		if err != nil {
+			continue
+		}
+		endpoint := mirrorEndpoint(mirror)
+		key := redactSourceURL(endpoint)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		sources = append(sources, sourceEndpoint{URL: endpoint, Origin: origin, Builtin: true})
+	}
+	for _, raw := range builtinCSVURLs {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		origin, err := vpngate.MirrorSourceOrigin(raw)
+		if err != nil {
+			continue
+		}
+		key := redactSourceURL(raw)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		sources = append(sources, sourceEndpoint{URL: raw, Origin: origin, Builtin: true})
+	}
+	return sources
+}
+
+func (m *Manager) discoverOfficialMirrors(ctx context.Context) []string {
+	sitesURL := strings.TrimSpace(m.officialSitesURL)
+	if !m.cfg.BuiltinMirrors || sitesURL == "" {
+		return nil
+	}
+	now := m.now()
+	m.sourceMu.Lock()
+	if !m.discoveredAt.IsZero() {
+		ttl := officialMirrorCacheTTL
+		if !m.discoveredOK {
+			ttl = officialMirrorRetryDelay
+		}
+		if now.Sub(m.discoveredAt) < ttl {
+			cached := cloneStrings(m.discoveredMirrors)
+			m.sourceMu.Unlock()
+			return cached
+		}
+	}
+	m.sourceMu.Unlock()
+
+	timeout := m.fetchTimeout()
+	if timeout > officialMirrorFetchMax {
+		timeout = officialMirrorFetchMax
+	}
+	raw, err := vpngate.NewClient(m.fetchUpstream, timeout).Fetch(ctx, sitesURL)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+		logx.Debug("VPNGate official mirror discovery failed", "url", redactSourceURL(sitesURL), "err", err)
+		m.sourceMu.Lock()
+		m.discoveredAt = now
+		m.discoveredOK = false
+		cached := cloneStrings(m.discoveredMirrors)
+		m.sourceMu.Unlock()
+		return cached
+	}
+	discovered := vpngate.ParseOfficialMirrorList(raw)
+	m.sourceMu.Lock()
+	m.discoveredAt = now
+	if len(discovered) > 0 {
+		m.discoveredMirrors = discovered
+		m.discoveredOK = true
+		m.sourceMu.Unlock()
+		logx.Info("VPNGate official mirrors discovered", "count", len(discovered))
+		return cloneStrings(discovered)
+	}
+	m.discoveredOK = false
+	cached := cloneStrings(m.discoveredMirrors)
+	m.sourceMu.Unlock()
+	return cached
 }
 
 // beginSourceRefresh snapshots the configured source list before any network
@@ -397,6 +506,19 @@ func (m *Manager) refreshLoop(ctx context.Context) {
 	}
 }
 
+type sourceFetchResult struct {
+	displayURL string
+	attempt    VPNGateSourceAttempt
+	nodes      []*node.Node
+}
+
+type retainedCandidate struct {
+	node        *node.Node
+	protected   bool
+	prevAliveAt time.Time
+	prevTCPOk   bool
+}
+
 func (m *Manager) refreshNodes(ctx context.Context, foreground bool) []*node.Node {
 	m.refreshMu.Lock()
 	defer m.refreshMu.Unlock()
@@ -415,87 +537,196 @@ func (m *Manager) refreshNodes(ctx context.Context, foreground bool) []*node.Nod
 		}
 	}
 	sources := m.beginSourceRefresh()
+	if m.cfg.BuiltinMirrors {
+		discovered := m.discoverOfficialMirrors(ctx)
+		sources = appendBuiltinSources(sources, discovered, m.builtinCSVURLs)
+	}
+	results := m.fetchAllSources(ctx, sources)
+
+	attempts := make([]VPNGateSourceAttempt, 0, len(results))
+	succeededURLs := make([]string, 0, len(results))
+	fetchedSets := make([][]*node.Node, 0, len(results))
+	for _, res := range results {
+		if res.attempt.URL == "" {
+			continue
+		}
+		attempts = append(attempts, res.attempt)
+		if res.attempt.OK {
+			succeededURLs = append(succeededURLs, res.displayURL)
+			fetchedSets = append(fetchedSets, res.nodes)
+		}
+	}
+
+	if ctx.Err() != nil {
+		return m.fallbackCachedNodes(ctx, attempts, false)
+	}
+	if len(succeededURLs) == 0 {
+		logx.Warn("all VPNGate sources failed; falling back to cached nodes")
+		return m.fallbackCachedNodes(ctx, attempts, true)
+	}
+
+	now := m.now().UTC()
+	nowStr := now.Format(time.RFC3339)
+
+	existing := m.existingNodesForMerge()
+	existingByKey := indexNodesByDedupKey(existing)
+	fresh, freshKeys := mergeFetchedNodes(fetchedSets, existingByKey, nowStr)
+	fresh = node.SortByScore(fresh)
+	if m.cfg.MaxScanRows > 0 && len(fresh) > m.cfg.MaxScanRows {
+		fresh = fresh[:m.cfg.MaxScanRows]
+		freshKeys = indexNodeKeys(fresh)
+	}
+
+	ttl := m.nodeHistoryTTL()
+	retained := m.collectRetainedHistory(existing, freshKeys, now, ttl)
+	if m.cfg.MaxScanRows > 0 {
+		if len(fresh) >= m.cfg.MaxScanRows {
+			retained = filterProtectedRetained(retained)
+		} else if len(retained) > m.cfg.MaxScanRows {
+			retained = retained[:m.cfg.MaxScanRows]
+		}
+	}
+
+	toBench := make([]*node.Node, 0, len(fresh)+len(retained))
+	toBench = append(toBench, fresh...)
+	for _, item := range retained {
+		toBench = append(toBench, item.node)
+	}
+
+	summary := currentSourceSummary(succeededURLs)
+	logx.Info("benchmarking candidates",
+		"source", summary,
+		"sources_ok", len(succeededURLs),
+		"sources_total", len(sources),
+		"fresh", len(fresh),
+		"history_candidates", len(retained),
+		"count", len(toBench),
+	)
+	m.runBenchmark(ctx, toBench)
+	if ctx.Err() != nil {
+		return m.fallbackCachedNodes(ctx, attempts, false)
+	}
+
+	for _, n := range toBench {
+		if n != nil && n.Tested && n.LatencyMS > 0 {
+			n.LastAliveAt = nowStr
+		}
+	}
+
+	keptRetained := selectAliveRetained(retained, now, ttl)
+	candidates, retainedCount := assembleCandidatePool(fresh, keptRetained, m.cfg.MaxScanRows)
+
+	if err := m.store.SaveNodes(candidates); err != nil {
+		logx.Warn("save nodes failed", "err", err)
+	}
+	if ctx.Err() != nil {
+		return m.fallbackCachedNodes(ctx, attempts, false)
+	}
+	m.setCandidatePool(candidates)
+	m.finishSourceRefresh(attempts, summary, true)
+	logx.Info("VPNGate sources aggregated",
+		"source", summary,
+		"sources_ok", len(succeededURLs),
+		"sources_total", len(sources),
+		"fresh", len(fresh),
+		"retained", retainedCount,
+		"nodes", len(candidates),
+	)
+	m.enrichPurity(ctx, candidates)
+	return candidates
+}
+
+func (m *Manager) fetchAllSources(ctx context.Context, sources []sourceEndpoint) []sourceFetchResult {
+	results := make([]sourceFetchResult, len(sources))
+	if len(sources) == 0 {
+		return results
+	}
 	timeout := m.fetchTimeout()
 	validationTimeout := mirrorValidationTimeout(timeout)
 	client := vpngate.NewClient(m.fetchUpstream, timeout)
-	attempts := make([]VPNGateSourceAttempt, 0)
-	for _, source := range sources {
-		if err := ctx.Err(); err != nil {
-			break
-		}
-		displayURL := redactSourceURL(source.URL)
-		attempt := VPNGateSourceAttempt{URL: displayURL}
-		if source.Origin != "" {
-			if err := m.validateMirror(ctx, source.Origin, validationTimeout); err != nil {
-				attempt.Error = err.Error()
-				attempt.FinishedAt = time.Now().Format(time.RFC3339)
-				attempts = append(attempts, attempt)
-				logx.Warn("VPNGate mirror rejected", "url", displayURL, "err", err)
-				if ctx.Err() != nil {
-					break
-				}
-				continue
-			}
-		}
-
-		raw, err := client.Fetch(ctx, source.URL)
-		if err != nil {
-			attempt.Error = err.Error()
-			attempt.FinishedAt = time.Now().Format(time.RFC3339)
-			attempts = append(attempts, attempt)
-			logx.Warn("VPNGate source fetch failed", "url", displayURL, "err", err)
-			if ctx.Err() != nil {
-				break
-			}
-			continue
-		}
-		parsed, err := vpngate.Parse(raw)
-		if err != nil {
-			attempt.Error = "parse: " + err.Error()
-			attempt.FinishedAt = time.Now().Format(time.RFC3339)
-			attempts = append(attempts, attempt)
-			logx.Warn("VPNGate source parse failed", "url", displayURL, "err", err)
-			continue
-		}
-		candidates := node.SortByScore(parsed)
-		if len(candidates) == 0 {
-			attempt.Error = "parse: no valid nodes"
-			attempt.FinishedAt = time.Now().Format(time.RFC3339)
-			attempts = append(attempts, attempt)
-			logx.Warn("VPNGate source returned no valid nodes", "url", displayURL)
-			continue
-		}
-		if len(candidates) > m.cfg.MaxScanRows && m.cfg.MaxScanRows > 0 {
-			candidates = candidates[:m.cfg.MaxScanRows]
-		}
-		logx.Info("benchmarking candidates", "source", displayURL, "count", len(candidates))
-		benchmark.Run(ctx, candidates, m.benchConcurrency(), m.benchTimeout())
-		if ctx.Err() != nil {
-			attempt.Error = ctx.Err().Error()
-			attempt.FinishedAt = time.Now().Format(time.RFC3339)
-			attempts = append(attempts, attempt)
-			break
-		}
-		if err := m.store.SaveNodes(candidates); err != nil {
-			logx.Warn("save nodes failed", "err", err)
-		}
-		if ctx.Err() != nil {
-			attempt.Error = ctx.Err().Error()
-			attempt.FinishedAt = time.Now().Format(time.RFC3339)
-			attempts = append(attempts, attempt)
-			break
-		}
-		m.setCandidatePool(candidates)
-		attempt.OK = true
-		attempt.FinishedAt = time.Now().Format(time.RFC3339)
-		attempts = append(attempts, attempt)
-		m.finishSourceRefresh(attempts, displayURL, true)
-		logx.Info("VPNGate source selected", "url", displayURL, "nodes", len(candidates))
-		m.enrichPurity(ctx, candidates)
-		return candidates
+	builtinTimeout := timeout
+	if builtinTimeout > builtinSourceFetchMax {
+		builtinTimeout = builtinSourceFetchMax
+	}
+	builtinClient := client
+	if builtinTimeout != timeout {
+		builtinClient = vpngate.NewClient(m.fetchUpstream, builtinTimeout)
 	}
 
-	logx.Warn("all VPNGate sources failed; falling back to cached nodes")
+	concurrency := maxSourceFetchConcurrency
+	if len(sources) < concurrency {
+		concurrency = len(sources)
+	}
+	sem := make(chan struct{}, concurrency)
+	var wg sync.WaitGroup
+	for i, source := range sources {
+		i, source := i, source
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			displayURL := redactSourceURL(source.URL)
+			attempt := VPNGateSourceAttempt{URL: displayURL}
+			finish := func(errMsg string) {
+				attempt.Error = errMsg
+				attempt.FinishedAt = m.now().Format(time.RFC3339)
+				results[i] = sourceFetchResult{displayURL: displayURL, attempt: attempt}
+			}
+
+			select {
+			case sem <- struct{}{}:
+			case <-ctx.Done():
+				finish(ctx.Err().Error())
+				return
+			}
+			defer func() { <-sem }()
+
+			if err := ctx.Err(); err != nil {
+				finish(err.Error())
+				return
+			}
+			if source.Origin != "" {
+				if err := m.validateMirror(ctx, source.Origin, validationTimeout); err != nil {
+					logx.Warn("VPNGate mirror rejected", "url", displayURL, "err", err)
+					finish(err.Error())
+					return
+				}
+			}
+
+			fetchClient := client
+			if source.Builtin {
+				fetchClient = builtinClient
+			}
+			raw, err := fetchClient.Fetch(ctx, source.URL)
+			if err != nil {
+				logx.Warn("VPNGate source fetch failed", "url", displayURL, "err", err)
+				finish(err.Error())
+				return
+			}
+			parsed, err := vpngate.Parse(raw)
+			if err != nil {
+				logx.Warn("VPNGate source parse failed", "url", displayURL, "err", err)
+				finish("parse: " + err.Error())
+				return
+			}
+			if len(parsed) == 0 {
+				logx.Warn("VPNGate source returned no valid nodes", "url", displayURL)
+				finish("parse: no valid nodes")
+				return
+			}
+			attempt.OK = true
+			attempt.FinishedAt = m.now().Format(time.RFC3339)
+			results[i] = sourceFetchResult{
+				displayURL: displayURL,
+				attempt:    attempt,
+				nodes:      parsed,
+			}
+		}()
+	}
+	wg.Wait()
+	return results
+}
+
+func (m *Manager) fallbackCachedNodes(ctx context.Context, attempts []VPNGateSourceAttempt, enrich bool) []*node.Node {
 	// An in-memory pool may be newer than the last successful disk write.
 	// Keep it authoritative during a transient source outage; only fall back
 	// to the persisted list when no candidate cache exists yet.
@@ -510,8 +741,367 @@ func (m *Manager) refreshNodes(ctx context.Context, foreground bool) []*node.Nod
 		}
 	}
 	m.finishSourceRefresh(attempts, "", false)
-	m.enrichPurity(ctx, cached)
+	if enrich && ctx.Err() == nil {
+		m.enrichPurity(ctx, cached)
+	}
 	return cached
+}
+
+func (m *Manager) existingNodesForMerge() []*node.Node {
+	if cached := m.candidateSnapshot(); len(cached) > 0 {
+		return cached
+	}
+	persisted, err := m.store.LoadNodes()
+	if err != nil {
+		return nil
+	}
+	return persisted
+}
+
+func mergeFetchedNodes(sets [][]*node.Node, existingByKey map[string]*node.Node, nowStr string) ([]*node.Node, map[string]struct{}) {
+	byKey := make(map[string]*node.Node)
+	order := make([]string, 0)
+	for _, set := range sets {
+		for _, n := range set {
+			if n == nil {
+				continue
+			}
+			key := nodeDedupKey(n)
+			if prev, exists := byKey[key]; !exists {
+				byKey[key] = cloneNode(n)
+				order = append(order, key)
+			} else if preferFetchedNode(n, prev) {
+				byKey[key] = cloneNode(n)
+			}
+		}
+	}
+
+	merged := make([]*node.Node, 0, len(order))
+	keys := make(map[string]struct{}, len(order))
+	for _, key := range order {
+		n := byKey[key]
+		n.LastSeenAt = nowStr
+		if old, ok := existingByKey[key]; ok && old != nil && old.LastAliveAt != "" {
+			n.LastAliveAt = old.LastAliveAt
+		}
+		merged = append(merged, n)
+		keys[key] = struct{}{}
+	}
+	return merged, keys
+}
+
+func (m *Manager) collectRetainedHistory(existing []*node.Node, freshKeys map[string]struct{}, now time.Time, ttl time.Duration) []retainedCandidate {
+	if ttl <= 0 || len(existing) == 0 {
+		return nil
+	}
+	cur := m.currentNode()
+	seen := make(map[string]struct{}, len(existing))
+	retained := make([]retainedCandidate, 0)
+
+	for _, old := range existing {
+		if old == nil || old.ConfigText == "" {
+			continue
+		}
+		key := nodeDedupKey(old)
+		if _, inFresh := freshKeys[key]; inFresh {
+			continue
+		}
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+
+		protected := isSameNode(old, cur) || m.isFixedNode(old)
+		if !protected && m.isBlacklisted(old) {
+			continue
+		}
+
+		aliveAt, hasAliveAt := parseNodeTime(old.LastAliveAt)
+		seenAt, hasSeenAt := parseNodeTime(old.LastSeenAt)
+		if !protected {
+			// Only retain nodes that have prior liveness evidence (either
+			// LastAliveAt from benchmark/tunnel health, or legacy nodes.json
+			// entries with a positive benchmark latency).
+			hasLiveness := hasAliveAt || (old.Tested && old.LatencyMS > 0)
+			if !hasLiveness {
+				continue
+			}
+			refTime := aliveAt
+			hasRef := hasAliveAt
+			if !hasRef && hasSeenAt {
+				refTime = seenAt
+				hasRef = true
+			}
+			if hasRef && now.Sub(refTime) > ttl {
+				continue
+			}
+		}
+
+		prevTCPOk := old.Tested && old.LatencyMS > 0
+		cloned := cloneNode(old)
+		cloned.Tested = false
+		cloned.LatencyMS = 0
+		retained = append(retained, retainedCandidate{
+			node:        cloned,
+			protected:   protected,
+			prevAliveAt: aliveAt,
+			prevTCPOk:   prevTCPOk,
+		})
+	}
+
+	sort.SliceStable(retained, func(i, j int) bool {
+		if retained[i].protected != retained[j].protected {
+			return retained[i].protected
+		}
+		if !retained[i].prevAliveAt.Equal(retained[j].prevAliveAt) {
+			return retained[i].prevAliveAt.After(retained[j].prevAliveAt)
+		}
+		return retained[i].node.Score > retained[j].node.Score
+	})
+	return retained
+}
+
+func filterProtectedRetained(items []retainedCandidate) []retainedCandidate {
+	var out []retainedCandidate
+	for _, item := range items {
+		if item.protected {
+			out = append(out, item)
+		}
+	}
+	return out
+}
+
+func selectAliveRetained(items []retainedCandidate, now time.Time, ttl time.Duration) []retainedCandidate {
+	kept := make([]retainedCandidate, 0, len(items))
+	for _, item := range items {
+		n := item.node
+		if n == nil {
+			continue
+		}
+		if n.Tested && n.LatencyMS > 0 {
+			kept = append(kept, item)
+			continue
+		}
+		if item.protected {
+			kept = append(kept, item)
+			continue
+		}
+		// Benchmark uses TCP dials, so pure UDP nodes that were previously
+		// verified via real tunnel health checks (and not TCP benchmark)
+		// cannot be proven dead by TCP timeout alone. Keep them until
+		// LastAliveAt expires without extending it.
+		if !item.prevTCPOk && isUDPProto(n.RemoteProto) && !item.prevAliveAt.IsZero() && now.Sub(item.prevAliveAt) <= ttl {
+			kept = append(kept, item)
+		}
+	}
+	sort.SliceStable(kept, func(i, j int) bool {
+		if kept[i].protected != kept[j].protected {
+			return kept[i].protected
+		}
+		iReachable := kept[i].node.Tested && kept[i].node.LatencyMS > 0
+		jReachable := kept[j].node.Tested && kept[j].node.LatencyMS > 0
+		if iReachable != jReachable {
+			return iReachable
+		}
+		if iReachable && kept[i].node.LatencyMS != kept[j].node.LatencyMS {
+			return kept[i].node.LatencyMS < kept[j].node.LatencyMS
+		}
+		if !kept[i].prevAliveAt.Equal(kept[j].prevAliveAt) {
+			return kept[i].prevAliveAt.After(kept[j].prevAliveAt)
+		}
+		return kept[i].node.Score > kept[j].node.Score
+	})
+	return kept
+}
+
+func assembleCandidatePool(fresh []*node.Node, retained []retainedCandidate, maxRows int) ([]*node.Node, int) {
+	var protected []*node.Node
+	var regularRetained []*node.Node
+	for _, item := range retained {
+		if item.protected {
+			protected = append(protected, item.node)
+		} else {
+			regularRetained = append(regularRetained, item.node)
+		}
+	}
+
+	if maxRows <= 0 {
+		out := make([]*node.Node, 0, len(fresh)+len(protected)+len(regularRetained))
+		out = append(out, protected...)
+		out = append(out, fresh...)
+		out = append(out, regularRetained...)
+		return node.SortByScore(out), len(protected) + len(regularRetained)
+	}
+
+	out := make([]*node.Node, 0, maxRows)
+	retainedCount := 0
+	for _, n := range protected {
+		if len(out) >= maxRows {
+			break
+		}
+		out = append(out, n)
+		retainedCount++
+	}
+	for _, n := range fresh {
+		if len(out) >= maxRows {
+			break
+		}
+		out = append(out, n)
+	}
+	for _, n := range regularRetained {
+		if len(out) >= maxRows {
+			break
+		}
+		out = append(out, n)
+		retainedCount++
+	}
+	return node.SortByScore(out), retainedCount
+}
+
+func currentSourceSummary(succeeded []string) string {
+	switch len(succeeded) {
+	case 0:
+		return ""
+	case 1:
+		return succeeded[0]
+	default:
+		return fmt.Sprintf("%s (+%d)", succeeded[0], len(succeeded)-1)
+	}
+}
+
+func nodeDedupKey(n *node.Node) string {
+	if n == nil {
+		return ""
+	}
+	if ip := strings.TrimSpace(n.IP); ip != "" {
+		return "ip:" + ip
+	}
+	return candidateKey(n)
+}
+
+func preferFetchedNode(candidate, existing *node.Node) bool {
+	return candidate.Score > existing.Score
+}
+
+func indexNodesByDedupKey(nodes []*node.Node) map[string]*node.Node {
+	idx := make(map[string]*node.Node, len(nodes))
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		key := nodeDedupKey(n)
+		if _, exists := idx[key]; !exists {
+			idx[key] = n
+		}
+	}
+	return idx
+}
+
+func indexNodeKeys(nodes []*node.Node) map[string]struct{} {
+	idx := make(map[string]struct{}, len(nodes))
+	for _, n := range nodes {
+		if n == nil {
+			continue
+		}
+		idx[nodeDedupKey(n)] = struct{}{}
+	}
+	return idx
+}
+
+func isSameNode(a, b *node.Node) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if a.IP != "" && b.IP != "" && a.IP == b.IP {
+		return true
+	}
+	return a.HostName != "" && b.HostName != "" && a.HostName == b.HostName
+}
+
+func isUDPProto(proto string) bool {
+	switch strings.ToLower(strings.TrimSpace(proto)) {
+	case "", "udp", "udp4":
+		return true
+	default:
+		return false
+	}
+}
+
+func parseNodeTime(value string) (time.Time, bool) {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return time.Time{}, false
+	}
+	t, err := time.Parse(time.RFC3339, value)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return t, true
+}
+
+func (m *Manager) now() time.Time {
+	if m.nowFunc != nil {
+		return m.nowFunc()
+	}
+	return time.Now()
+}
+
+func (m *Manager) nodeHistoryTTL() time.Duration {
+	if m.cfg.NodeHistoryTTL < 0 {
+		return 0
+	}
+	if m.cfg.NodeHistoryTTL > 0 {
+		return m.cfg.NodeHistoryTTL
+	}
+	return config.DefaultNodeHistoryTTL
+}
+
+func (m *Manager) runBenchmark(ctx context.Context, nodes []*node.Node) {
+	if len(nodes) == 0 {
+		return
+	}
+	runner := m.benchRunner
+	if runner == nil {
+		runner = benchmark.Run
+	}
+	runner(ctx, nodes, m.benchConcurrency(), m.benchTimeout())
+}
+
+// markNodeAlive updates the verified liveness timestamp for a node that just
+// passed a real tunnel health check so it can be incrementally retained even
+// when it temporarily rotates out of the VPNGate feed.
+func (m *Manager) markNodeAlive(n *node.Node) {
+	if n == nil {
+		return
+	}
+	nowStr := m.now().UTC().Format(time.RFC3339)
+
+	m.mu.Lock()
+	if m.current != nil && isSameNode(m.current, n) {
+		c := cloneNode(m.current)
+		c.LastAliveAt = nowStr
+		m.current = c
+	}
+	m.mu.Unlock()
+
+	key := nodeDedupKey(n)
+	m.candidateMu.Lock()
+	updated := false
+	next := make([]*node.Node, len(m.candidatePool))
+	for i, item := range m.candidatePool {
+		if item != nil && nodeDedupKey(item) == key {
+			c := cloneNode(item)
+			c.LastAliveAt = nowStr
+			next[i] = c
+			updated = true
+		} else {
+			next[i] = item
+		}
+	}
+	if updated {
+		m.candidatePool = next
+	}
+	m.candidateMu.Unlock()
 }
 
 func (m *Manager) fetchTimeout() time.Duration {
@@ -554,11 +1144,11 @@ func (m *Manager) setCandidatePool(nodes []*node.Node) {
 	clean := make([]*node.Node, 0, len(nodes))
 	for _, n := range nodes {
 		if n != nil {
-			clean = append(clean, n)
+			clean = append(clean, cloneNode(n))
 		}
 	}
 	m.candidateMu.Lock()
-	m.candidatePool = append([]*node.Node(nil), clean...)
+	m.candidatePool = clean
 	m.candidateMu.Unlock()
 	select {
 	case m.candidateCh <- struct{}{}:

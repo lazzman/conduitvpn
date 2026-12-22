@@ -67,3 +67,17 @@ func TestParseRejectsPayloadWithoutVPNGateHeader(t *testing.T) {
 		t.Fatalf("Parse() error = %v, want missing VPNGate CSV header", err)
 	}
 }
+
+func TestParseRemoteFallsBackToProtoDirective(t *testing.T) {
+	profile := "client\ndev tun\nproto tcp\nremote 8.8.8.8 443\ncipher AES-128-CBC\nauth SHA1\n"
+	encoded := base64.StdEncoding.EncodeToString([]byte(profile))
+	raw := "*vpn_servers\n#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,LogType,Operator,Message,OpenVPN_ConfigData_Base64\n" +
+		"vpn-tcp,8.8.8.8,100,10,1000,Japan,JP,1,100,2weeks,Operator,," + encoded + "\n"
+	nodes, err := Parse([]byte(raw))
+	if err != nil {
+		t.Fatalf("Parse() error = %v", err)
+	}
+	if len(nodes) != 1 || nodes[0].RemoteProto != "tcp" || nodes[0].RemotePort != 443 {
+		t.Fatalf("parsed remote = %#v, want tcp:443", nodes)
+	}
+}

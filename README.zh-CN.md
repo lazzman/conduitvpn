@@ -158,7 +158,7 @@ docker run -d --name conduitvpn \
 | 分组 | 变量 |
 | --- | --- |
 | 运行时 | `NETWORK_MODE`、`CONDUIT_DATA_DIR`、`--data-dir`、`LOG_LEVEL` |
-| 节点来源与测速 | `VPNGATE_API_URL`、`FETCH_TIMEOUT_SECONDS`、`FETCH_INTERVAL_SECONDS`、`TARGET_VALID_NODES`、`MAX_SCAN_ROWS`、`BENCH_CONCURRENCY`、`BENCH_TIMEOUT_SECONDS`；镜像 origin 通过 Web 管理后台配置 |
+| 节点来源与测速 | `VPNGATE_API_URL`、`VPNGATE_BUILTIN_MIRRORS`、`FETCH_TIMEOUT_SECONDS`、`FETCH_INTERVAL_SECONDS`、`TARGET_VALID_NODES`、`MAX_SCAN_ROWS`、`NODE_HISTORY_TTL_SECONDS`、`BENCH_CONCURRENCY`、`BENCH_TIMEOUT_SECONDS`；镜像 origin 通过 Web 管理后台配置 |
 | 隧道与健康探测 | `CONNECT_TIMEOUT_SECONDS`、`PROBE_SETTLE_SECONDS`、`PROBE_INTERVAL_SECONDS`、`PROBE_TIMEOUT_SECONDS`、`INITIAL_PROBE_TRIES`、`HEALTH_MAX_FAILS`、`HEALTH_ADDR`、`OPENVPN_AUTH_USER`、`OPENVPN_AUTH_PASS` |
 | 路由 | `ROUTE_MODE`、`ROUTE_COUNTRY`、`ROUTE_NODE`、`LATENCY_INTERVAL_SECONDS` |
 | 本地代理 | `LOCAL_PROXY_HOST`、`LOCAL_PROXY_PORT`、`LOCAL_PROXY_USER`、`LOCAL_PROXY_PASS`、`LOCAL_PROXY_MAX_CONNECTIONS`、`DNS_SERVER` |
@@ -176,7 +176,7 @@ docker run -d --name conduitvpn \
 
 点击管理后台顶部的齿轮图标打开 **VPNGate 镜像**，可直接粘贴从网页复制的镜像列表。前端会提取明确的 `http://` 或 `https://` 地址，去掉 `/cn/` 等路径、重复项，并整理为一行一个节点源。节点源可携带 HTTP Basic Auth userinfo，例如 `https://<密码>@mirror.example/` 或 `https://<用户名>:<密码>@mirror.example/`；凭据中的保留字符需 URL 编码。服务端会再次解析并校验 DNS，拒绝回环、私网、链路本地、保留、多播和无法解析的目标。原始文本上限为 16 KiB，镜像数量上限为 64 条。
 
-`VPNGATE_API_URL` 仍是官方完整 API 地址，每轮始终优先请求它。镜像保存为 `scheme://[userinfo@]host[:port]`，请求时统一追加 `scheme://[userinfo@]host[:port]/api/iphone/`，其中 userinfo 会作为 HTTP Basic Auth 凭据。禁止 HTTP 重定向。保存的凭据仅保存在 `vpngate_sources.json`（权限 `0600`）中，并会从 API 响应、设置界面、日志和尝试明细中剥离。对未带凭据的同源地址直接保存会保留已有凭据；重新粘贴完整带凭据 URL 可更新凭据，删除该节点源后保存可移除凭据。只有 HTTP 200 且成功解析出至少一个有效节点的来源才算成功；整轮失败时不会中断当前隧道，也不会覆盖旧候选缓存。周期刷新使用 `FETCH_INTERVAL_SECONDS`，手动刷新和保存配置会在进行中的刷新期间合并为下一轮请求。
+`VPNGATE_API_URL` 仍是官方完整 API 地址；每轮刷新会并发拉取官方源与全部已配置镜像，并按 IP 去重聚合（同 IP 优先保留更高分及靠前来源的记录）。默认开启 `VPNGATE_BUILTIN_MIRRORS=true`，会自动额外并发聚合内置的公开 VPNGate CSV 镜像与从 `https://www.vpngate.net/en/sites.aspx` 动态发现的官方镜像站（缓存 30 分钟）；设为 `false` 可关闭内置源、仅使用 `VPNGATE_API_URL` 与手动配置的镜像。对于之前已验证存活的历史节点，会在 `NODE_HISTORY_TTL_SECONDS`（默认 `21600`，即 6 小时；设为 `0` 关闭）窗口内跨轮次增量保留并参与复测，失效或已拉黑的历史节点会被淘汰，最终候选池总数仍受 `MAX_SCAN_ROWS` 上限约束。镜像保存为 `scheme://[userinfo@]host[:port]`，请求时统一追加 `scheme://[userinfo@]host[:port]/api/iphone/`，其中 userinfo 会作为 HTTP Basic Auth 凭据。禁止 HTTP 重定向。保存的凭据仅保存在 `vpngate_sources.json`（权限 `0600`）中，并会从 API 响应、设置界面、日志和尝试明细中剥离。对未带凭据的同源地址直接保存会保留已有凭据；重新粘贴完整带凭据 URL 可更新凭据，删除该节点源后保存可移除凭据。只有 HTTP 200 且成功解析出至少一个有效节点的来源才算成功；整轮全部源失败时不会中断当前隧道，也不会覆盖旧候选缓存。周期刷新使用 `FETCH_INTERVAL_SECONDS`，手动刷新和保存配置会在进行中的刷新期间合并为下一轮请求。
 
 CSV 解析器兼容 UTF-8 BOM、表头前的元数据，以及 `Hostname`、`DDNS_HostName` 等常见列名变体；缺失主机名时会回退到已校验的节点 IP。拉取时会显式关闭 gzip 协商，以避开部分旧 IIS 镜像声明压缩但返回异常正文的问题。对于响应较慢的镜像，可将 `FETCH_TIMEOUT_SECONDS` 调高（例如 `120`）；这些兼容处理无需额外配置。
 

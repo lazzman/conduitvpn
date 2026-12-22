@@ -130,6 +130,7 @@ func (m *Manager) coldStart(ctx context.Context, n *node.Node) error {
 	for i := 0; i < tries; i++ {
 		probeErr := m.prober.Check(ctx)
 		if probeErr == nil {
+			m.markNodeAlive(n)
 			m.setState(StateConnected, n.HostName)
 			logx.Info("tunnel healthy", "host", n.HostName, "remote", n.RemoteAddr())
 			return nil
@@ -231,6 +232,7 @@ func (m *Manager) switchTo(ctx context.Context, n *node.Node) error {
 		return failStandby(err)
 	}
 	m.adoptTunnel(next, n)
+	m.markNodeAlive(n)
 	m.setState(StateConnected, n.HostName)
 	logx.Info("handoff complete", "host", n.HostName, "remote", n.RemoteAddr())
 	return nil

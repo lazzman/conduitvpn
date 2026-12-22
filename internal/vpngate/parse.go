@@ -17,7 +17,10 @@ import (
 // VPNGate API layout: an optional metadata/preamble section, a
 // "#HostName,IP,..." CSV header, then data rows. The last column is the
 // base64-encoded OpenVPN config of the node.
-var remoteRe = regexp.MustCompile(`(?m)^remote\s+(\S+)\s+(\d+)(?:\s+(udp|tcp))?`)
+var (
+	remoteRe = regexp.MustCompile(`(?m)^remote\s+(\S+)\s+(\d+)(?:\s+(udp4?|tcp4?|tcp-client))?`)
+	protoRe  = regexp.MustCompile(`(?m)^proto\s+(udp4?|tcp4?|tcp-client)\b`)
+)
 
 func Parse(raw []byte) ([]*node.Node, error) {
 	records, err := readCSV(raw)
@@ -380,7 +383,8 @@ func decodeConfig(b64 string) (string, error) {
 }
 
 // parseRemote extracts the first "remote host port [proto]" line from the
-// OpenVPN config; falls back to the node IP with UDP/1194.
+// OpenVPN config and falls back to the profile's "proto" directive when the
+// remote line omits the protocol.
 func parseRemote(cfg string, fallbackHost string) (string, int, string) {
 	m := remoteRe.FindStringSubmatch(cfg)
 	if m == nil {
@@ -389,6 +393,13 @@ func parseRemote(cfg string, fallbackHost string) (string, int, string) {
 	port, _ := strconv.Atoi(m[2])
 	proto := m[3]
 	if proto == "" {
+		if pm := protoRe.FindStringSubmatch(cfg); pm != nil {
+			proto = pm[1]
+		}
+	}
+	if strings.HasPrefix(proto, "tcp") {
+		proto = "tcp"
+	} else {
 		proto = "udp"
 	}
 	return m[1], port, proto

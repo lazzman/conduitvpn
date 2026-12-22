@@ -27,8 +27,10 @@ type Node struct {
 	RemoteProto string `json:"remote_proto"`
 
 	// Measured locally.
-	LatencyMS int  `json:"latency_ms"` // 0 = unknown / unreachable
-	Tested    bool `json:"tested"`
+	LatencyMS   int    `json:"latency_ms"` // 0 = unknown / unreachable
+	Tested      bool   `json:"tested"`
+	LastSeenAt  string `json:"last_seen_at,omitempty"`
+	LastAliveAt string `json:"last_alive_at,omitempty"`
 }
 
 // SortByScore returns nodes ordered by VPNGate score, highest first.

@@ -15,6 +15,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"conduitvpn/internal/benchmark"
 	"conduitvpn/internal/config"
 	"conduitvpn/internal/egress"
 	"conduitvpn/internal/health"
@@ -66,13 +67,21 @@ type Manager struct {
 	upstreamRT    *upstream.Runtime
 
 	// VPNGate source configuration and ephemeral refresh status.
-	sourceMu     sync.Mutex
-	mirrors      []string
-	sourceStatus VPNGateSourceStatus
+	sourceMu          sync.Mutex
+	mirrors           []string
+	sourceStatus      VPNGateSourceStatus
+	builtinCSVURLs    []string
+	officialSitesURL  string
+	discoveredMirrors []string
+	discoveredAt      time.Time
+	discoveredOK      bool
 	// mirrorValidator is injectable for deterministic manager tests; the
 	// production default is vpngate.ValidateMirrorOrigin.
 	mirrorValidator func(context.Context, string) error
-	refreshMu       sync.Mutex
+	// benchRunner and nowFunc are injectable for deterministic tests.
+	benchRunner func(context.Context, []*node.Node, int, time.Duration)
+	nowFunc     func() time.Time
+	refreshMu   sync.Mutex
 
 	// The latest benchmarked pool can be replaced while the current tunnel is
 	// being monitored. Readers always receive a snapshot of the slice.
@@ -166,6 +175,10 @@ func New(cfg config.Config) *Manager {
 		purityLookup: purity.NewClient(12 * time.Second).Lookup,
 	}
 	m.mirrorValidator = vpngate.ValidateMirrorOrigin
+	m.builtinCSVURLs = vpngate.BuiltinCSVFeedURLs()
+	m.officialSitesURL = vpngate.OfficialMirrorListURL
+	m.benchRunner = benchmark.Run
+	m.nowFunc = time.Now
 	m.loadVPNGateSources()
 	m.blacklistVerifier = m.verifyBlacklistedNode
 	// Persisted route config (set via the web UI) wins over env defaults.
@@ -480,6 +493,7 @@ func (m *Manager) stopTunnel() {
 func (m *Manager) monitor(ctx context.Context, n *node.Node) error {
 	m.setState(StateConnected, n.HostName)
 	fails := 0
+	var lastAliveMark time.Time
 	ticker := time.NewTicker(m.cfg.ProbeInterval)
 	defer ticker.Stop()
 	latTicker := time.NewTicker(m.cfg.LatencyInterval)
@@ -511,6 +525,11 @@ func (m *Manager) monitor(ctx context.Context, n *node.Node) error {
 					logx.Info("probe recovered", "host", n.HostName, "after_fails", fails)
 				}
 				fails = 0
+				now := m.now()
+				if lastAliveMark.IsZero() || now.Sub(lastAliveMark) >= time.Minute {
+					m.markNodeAlive(n)
+					lastAliveMark = now
+				}
 			}
 		case <-latTicker.C:
 			m.measureLiveLatency(ctx, n)

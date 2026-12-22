@@ -1,7 +1,11 @@
 package manager
 
 import (
+	"context"
+	"net"
+	"sync"
 	"testing"
+	"time"
 
 	"conduitvpn/internal/node"
 )
@@ -46,6 +50,84 @@ func TestSnapshotIncludesTargetNode(t *testing.T) {
 	if snap.TargetNode == nil || snap.TargetNode.HostName != "vpn-b" {
 		t.Fatalf("target = %+v", snap.TargetNode)
 	}
+}
+
+func TestCurrentNodeMutationsDoNotRaceWithCandidateReaders(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	go func() {
+		for {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			_ = conn.Close()
+		}
+	}()
+	tcpAddr := ln.Addr().(*net.TCPAddr)
+
+	m := testManager(t, "auto", "", "")
+	initial := []*node.Node{
+		{
+			HostName:    "vpn-a",
+			IP:          "1.1.1.1",
+			Score:       9000,
+			ConfigText:  "client\ndev tun\nremote 1.1.1.1 443 tcp\n",
+			RemoteHost:  "127.0.0.1",
+			RemotePort:  tcpAddr.Port,
+			RemoteProto: "tcp",
+			Tested:      true,
+			LatencyMS:   40,
+			LastAliveAt: time.Now().UTC().Format(time.RFC3339),
+		},
+	}
+	m.setCandidatePool(initial)
+
+	snapNodes := m.candidateSnapshot()
+	m.setCurrent(snapNodes[0])
+
+	// Verify setCurrent isolates m.current from the candidate pool pointer.
+	if m.currentNode() == snapNodes[0] {
+		t.Fatal("m.current must not share a mutable *node.Node pointer with candidatePool")
+	}
+
+	ctx := context.Background()
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			m.markNodeAlive(snapNodes[0])
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 50; i++ {
+			m.measureLiveLatency(ctx, snapNodes[0])
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			existing := m.existingNodesForMerge()
+			_ = m.collectRetainedHistory(existing, map[string]struct{}{}, time.Now().UTC(), time.Hour)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			cur := m.currentNode()
+			if cur != nil {
+				_ = cur.LastAliveAt
+				_ = cur.LatencyMS
+			}
+			_ = m.Snapshot()
+		}
+	}()
+	wg.Wait()
 }
 
 func TestAdoptTunnelIsolatesCurrentNode(t *testing.T) {

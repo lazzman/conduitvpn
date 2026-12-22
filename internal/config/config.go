@@ -22,10 +22,12 @@ type Config struct {
 	NetworkMode      string
 	DataDir          string
 	APIURL           string
+	BuiltinMirrors   bool
 	FetchTimeout     time.Duration
 	FetchInterval    time.Duration
 	TargetValidNodes int
 	MaxScanRows      int
+	NodeHistoryTTL   time.Duration
 	BenchConcurrency int
 	BenchTimeout     time.Duration
 	LogLevel         string
@@ -83,6 +85,23 @@ type Config struct {
 	LatencyInterval time.Duration
 }
 
+const (
+	DefaultNodeHistoryTTL = 6 * time.Hour
+	maxDuration           = time.Duration(1<<63 - 1)
+	maxDurationSeconds    = int64(maxDuration / time.Second)
+)
+
+func parseNodeHistoryTTL() time.Duration {
+	sec := envInt("NODE_HISTORY_TTL_SECONDS", int(DefaultNodeHistoryTTL/time.Second))
+	if sec <= 0 {
+		return -1
+	}
+	if int64(sec) > maxDurationSeconds {
+		return maxDuration
+	}
+	return time.Duration(sec) * time.Second
+}
+
 func envStr(key, def string) string {
 	if v := os.Getenv(key); v != "" {
 		return v
@@ -99,16 +118,33 @@ func envInt(key string, def int) int {
 	return def
 }
 
+func envBool(key string, def bool) bool {
+	v := strings.TrimSpace(strings.ToLower(os.Getenv(key)))
+	if v == "" {
+		return def
+	}
+	switch v {
+	case "1", "true", "yes", "on":
+		return true
+	case "0", "false", "no", "off":
+		return false
+	default:
+		return def
+	}
+}
+
 func Load() Config {
 	networkMode := envStr("NETWORK_MODE", "")
 	return Config{
 		NetworkMode:      networkMode,
 		DataDir:          envStr("CONDUIT_DATA_DIR", DefaultDataDir(networkMode)),
 		APIURL:           envStr("VPNGATE_API_URL", "https://www.vpngate.net/api/iphone/"),
+		BuiltinMirrors:   envBool("VPNGATE_BUILTIN_MIRRORS", true),
 		FetchTimeout:     time.Duration(envInt("FETCH_TIMEOUT_SECONDS", 30)) * time.Second,
 		FetchInterval:    time.Duration(envInt("FETCH_INTERVAL_SECONDS", 1260)) * time.Second,
 		TargetValidNodes: envInt("TARGET_VALID_NODES", 3),
 		MaxScanRows:      envInt("MAX_SCAN_ROWS", 300),
+		NodeHistoryTTL:   parseNodeHistoryTTL(),
 		BenchConcurrency: envInt("BENCH_CONCURRENCY", 50),
 		BenchTimeout:     time.Duration(envInt("BENCH_TIMEOUT_SECONDS", 10)) * time.Second,
 		LogLevel:         envStr("LOG_LEVEL", "info"),

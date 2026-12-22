@@ -20,9 +20,34 @@ import (
 )
 
 func managerTestVPNGateCSV(host string) []byte {
-	profile := "client\ndev tun\nproto udp\nremote 8.8.8.8 1194 udp\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\nauth-nocache\nremote-cert-tls server\ncipher AES-256-GCM\nauth SHA256\nverb 3\n"
-	encoded := base64.StdEncoding.EncodeToString([]byte(profile))
-	return []byte(fmt.Sprintf("*vpn_servers\n#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,LogType,Operator,Message,OpenVPN_ConfigData_Base64\n%s,8.8.8.8,9000,20,1000000,Japan,JP,1,100,OpenVPN,Test,,%s\n*END\n", host, encoded))
+	return managerTestVPNGateCSVRows([]testCSVRow{{host: host, ip: "8.8.8.8", score: 9000, proto: "udp"}})
+}
+
+type testCSVRow struct {
+	host  string
+	ip    string
+	score int
+	proto string
+}
+
+func managerTestVPNGateCSVRows(rows []testCSVRow) []byte {
+	var b strings.Builder
+	b.WriteString("*vpn_servers\n#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,LogType,Operator,Message,OpenVPN_ConfigData_Base64\n")
+	for _, r := range rows {
+		proto := r.proto
+		if proto == "" {
+			proto = "udp"
+		}
+		port := 1194
+		if proto == "tcp" {
+			port = 443
+		}
+		profile := fmt.Sprintf("client\ndev tun\nproto %s\nremote %s %d %s\nresolv-retry infinite\nnobind\npersist-key\npersist-tun\nauth-nocache\nremote-cert-tls server\ncipher AES-256-GCM\nauth SHA256\nverb 3\n", proto, r.ip, port, proto)
+		encoded := base64.StdEncoding.EncodeToString([]byte(profile))
+		fmt.Fprintf(&b, "%s,%s,%d,20,1000000,Japan,JP,1,100,OpenVPN,Test,,%s\n", r.host, r.ip, r.score, encoded)
+	}
+	b.WriteString("*END\n")
+	return []byte(b.String())
 }
 
 func managerSourceTestConfig(t *testing.T, officialURL string) *Manager {
@@ -38,29 +63,34 @@ func managerSourceTestConfig(t *testing.T, officialURL string) *Manager {
 	}
 	m := New(cfg)
 	m.mirrorValidator = func(context.Context, string) error { return nil }
+	m.benchRunner = func(_ context.Context, nodes []*node.Node, _ int, _ time.Duration) {
+		for _, n := range nodes {
+			n.Tested = true
+		}
+	}
 	return m
 }
 
 func TestRefreshSourcesOfficialThenMirrorFallback(t *testing.T) {
 	var pathsMu sync.Mutex
-	var paths []string
+	paths := map[string]bool{}
 	official := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pathsMu.Lock()
-		paths = append(paths, "official:"+r.URL.Path)
+		paths["official:"+r.URL.Path] = true
 		pathsMu.Unlock()
 		http.Error(w, "upstream unavailable", http.StatusBadGateway)
 	}))
 	defer official.Close()
 	mirrorBad := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pathsMu.Lock()
-		paths = append(paths, "bad:"+r.URL.Path)
+		paths["bad:"+r.URL.Path] = true
 		pathsMu.Unlock()
 		_, _ = w.Write([]byte("not csv"))
 	}))
 	defer mirrorBad.Close()
 	mirrorGood := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pathsMu.Lock()
-		paths = append(paths, "good:"+r.URL.Path)
+		paths["good:"+r.URL.Path] = true
 		pathsMu.Unlock()
 		_, _ = w.Write(managerTestVPNGateCSV("mirror-good"))
 	}))
@@ -80,12 +110,12 @@ func TestRefreshSourcesOfficialThenMirrorFallback(t *testing.T) {
 		t.Fatalf("attempts = %#v", status.Attempts)
 	}
 	pathsMu.Lock()
-	gotPaths := append([]string{}, paths...)
-	pathsMu.Unlock()
-	wantPaths := []string{"official:/", "bad:" + mirrorAPIPath, "good:" + mirrorAPIPath}
-	if strings.Join(gotPaths, "\n") != strings.Join(wantPaths, "\n") {
-		t.Fatalf("request order = %#v, want %#v", gotPaths, wantPaths)
+	for _, want := range []string{"official:/", "bad:" + mirrorAPIPath, "good:" + mirrorAPIPath} {
+		if !paths[want] {
+			t.Fatalf("missing request %q in %#v", want, paths)
+		}
 	}
+	pathsMu.Unlock()
 	if status.Refreshing {
 		t.Fatal("refreshing remained true after refresh")
 	}
@@ -211,29 +241,301 @@ func TestAuthenticatedMirrorUsesBasicAuthAndRedactsConfiguration(t *testing.T) {
 	}
 }
 
-func TestRefreshSourcesStopsAfterOfficialSuccess(t *testing.T) {
-	var mirrorRequests int
+func TestRefreshSourcesAggregatesAndDeduplicatesByIP(t *testing.T) {
 	official := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		_, _ = w.Write(managerTestVPNGateCSV("official-node"))
+		_, _ = w.Write(managerTestVPNGateCSVRows([]testCSVRow{
+			{host: "official-a", ip: "8.8.8.8", score: 9000, proto: "tcp"},
+			{host: "dup-low", ip: "1.1.1.1", score: 5000, proto: "tcp"},
+			{host: "", ip: "4.2.2.4", score: 6000, proto: "tcp"},
+		}))
 	}))
 	defer official.Close()
-	mirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		mirrorRequests++
-		_, _ = w.Write(managerTestVPNGateCSV("mirror-node"))
+	mirror1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(managerTestVPNGateCSVRows([]testCSVRow{
+			{host: "dup-high", ip: "1.1.1.1", score: 8000, proto: "tcp"},
+			{host: "mirror-tie-explicit", ip: "4.2.2.4", score: 6000, proto: "tcp"},
+			{host: "mirror-c", ip: "9.9.9.9", score: 7000, proto: "tcp"},
+		}))
 	}))
-	defer mirror.Close()
+	defer mirror1.Close()
+	mirrorFail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "mirror down", http.StatusBadGateway)
+	}))
+	defer mirrorFail.Close()
+
 	m := managerSourceTestConfig(t, official.URL)
-	m.mirrors = []string{mirror.URL}
+	m.mirrors = []string{mirror1.URL, mirrorFail.URL}
 	got := m.refreshNodes(context.Background(), false)
-	if len(got) != 1 || got[0].HostName != "official-node" {
-		t.Fatalf("nodes = %#v, want official-node", got)
+	if len(got) != 4 {
+		t.Fatalf("aggregated nodes = %d (%#v), want 4", len(got), got)
 	}
-	if mirrorRequests != 0 {
-		t.Fatalf("mirror requests = %d, want 0 after official success", mirrorRequests)
+	if got[0].HostName != "official-a" || got[1].HostName != "dup-high" || got[2].HostName != "mirror-c" || got[3].HostName != "4.2.2.4" {
+		t.Fatalf("deduplicated order/selection = [%s, %s, %s, %s], want [official-a, dup-high, mirror-c, 4.2.2.4]",
+			got[0].HostName, got[1].HostName, got[2].HostName, got[3].HostName)
 	}
 	status := m.VPNGateSourceStatus()
-	if len(status.Attempts) != 1 || !status.Attempts[0].OK || status.CurrentSource != official.URL {
-		t.Fatalf("status = %+v", status)
+	if len(status.Attempts) != 3 || !status.Attempts[0].OK || !status.Attempts[1].OK || status.Attempts[2].OK {
+		t.Fatalf("attempts = %#v", status.Attempts)
+	}
+	if want := official.URL + " (+1)"; status.CurrentSource != want {
+		t.Fatalf("CurrentSource = %q, want %q", status.CurrentSource, want)
+	}
+}
+
+func TestRefreshRetainsAliveHistoryAndEvictsDeadOrExpired(t *testing.T) {
+	var roundMu sync.Mutex
+	round := 1
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		roundMu.Lock()
+		r := round
+		roundMu.Unlock()
+		switch r {
+		case 1:
+			_, _ = w.Write(managerTestVPNGateCSVRows([]testCSVRow{
+				{host: "node-a", ip: "8.8.8.8", score: 9000, proto: "tcp"},
+				{host: "node-b", ip: "1.1.1.1", score: 8500, proto: "tcp"},
+				{host: "node-c", ip: "9.9.9.9", score: 8000, proto: "tcp"},
+				{host: "node-d", ip: "4.2.2.1", score: 7500, proto: "tcp"},
+			}))
+		case 2:
+			_, _ = w.Write(managerTestVPNGateCSVRows([]testCSVRow{
+				{host: "node-e", ip: "4.2.2.2", score: 7000, proto: "tcp"},
+			}))
+		default:
+			_, _ = w.Write(managerTestVPNGateCSVRows([]testCSVRow{
+				{host: "node-f", ip: "4.2.2.3", score: 6500, proto: "tcp"},
+			}))
+		}
+	}))
+	defer server.Close()
+
+	now := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
+	m := managerSourceTestConfig(t, server.URL)
+	m.cfg.NodeHistoryTTL = 6 * time.Hour
+	m.nowFunc = func() time.Time { return now }
+
+	latencies := map[string]int{
+		"8.8.8.8": 20, // node-a alive
+		"1.1.1.1": 30, // node-b alive in round 1
+		"9.9.9.9": 40, // node-c alive in round 1, then blacklisted
+		"4.2.2.1": 0,  // node-d never reachable
+	}
+	m.benchRunner = func(_ context.Context, nodes []*node.Node, _ int, _ time.Duration) {
+		for _, n := range nodes {
+			n.Tested = true
+			n.LatencyMS = latencies[n.IP]
+		}
+	}
+
+	got1 := m.refreshNodes(context.Background(), false)
+	if len(got1) != 4 {
+		t.Fatalf("round 1 nodes = %d, want 4", len(got1))
+	}
+	m.markBlacklisted(&node.Node{HostName: "node-c", IP: "9.9.9.9"}, "probe failed")
+
+	// Round 2 (1 hour later): node-a stays alive, node-b dies on re-benchmark,
+	// node-c is blacklisted, node-d was never alive, node-e is fresh.
+	now = now.Add(time.Hour)
+	roundMu.Lock()
+	round = 2
+	roundMu.Unlock()
+	latencies = map[string]int{
+		"8.8.8.8": 25,
+		"1.1.1.1": 0,
+		"4.2.2.2": 15,
+	}
+	got2 := m.refreshNodes(context.Background(), false)
+	hosts2 := make(map[string]*node.Node, len(got2))
+	for _, n := range got2 {
+		hosts2[n.HostName] = n
+	}
+	if len(got2) != 2 || hosts2["node-a"] == nil || hosts2["node-e"] == nil {
+		t.Fatalf("round 2 nodes = %#v, want only node-a and node-e", got2)
+	}
+	if hosts2["node-a"].LatencyMS != 25 || hosts2["node-a"].LastAliveAt != now.Format(time.RFC3339) {
+		t.Fatalf("retained node-a not updated: %+v", hosts2["node-a"])
+	}
+
+	// Round 3 (7 hours later, beyond 6h TTL): node-a expires and is evicted.
+	now = now.Add(7 * time.Hour)
+	roundMu.Lock()
+	round = 3
+	roundMu.Unlock()
+	latencies = map[string]int{"8.8.8.8": 20, "4.2.2.2": 15, "4.2.2.3": 18}
+	got3 := m.refreshNodes(context.Background(), false)
+	if len(got3) != 1 || got3[0].HostName != "node-f" {
+		t.Fatalf("round 3 nodes = %#v, want only fresh node-f after TTL expiry", got3)
+	}
+}
+
+func TestRefreshRetainsAliveHistoryAcrossRestartAndRespectsDisabledTTL(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(managerTestVPNGateCSVRows([]testCSVRow{
+			{host: "fresh-node", ip: "4.2.2.2", score: 7000, proto: "tcp"},
+		}))
+	}))
+	defer server.Close()
+
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	dir := t.TempDir()
+	store := state.NewStore(dir)
+	seed := []*node.Node{{
+		HostName:    "persisted-alive",
+		IP:          "8.8.8.8",
+		Score:       9500,
+		RemoteHost:  "8.8.8.8",
+		RemotePort:  443,
+		RemoteProto: "tcp",
+		ConfigText:  "client\ndev tun\nproto tcp\nremote 8.8.8.8 443 tcp\n",
+		Tested:      true,
+		LatencyMS:   30,
+		LastSeenAt:  now.Add(-time.Hour).Format(time.RFC3339),
+		LastAliveAt: now.Add(-time.Hour).Format(time.RFC3339),
+	}}
+	if err := store.SaveNodes(seed); err != nil {
+		t.Fatal(err)
+	}
+
+	// Fresh manager instance simulating restart (empty in-memory candidatePool).
+	cfg := config.Config{
+		DataDir:        dir,
+		APIURL:         server.URL,
+		FetchTimeout:   time.Second,
+		MaxScanRows:    10,
+		NodeHistoryTTL: 6 * time.Hour,
+	}
+	m := New(cfg)
+	m.nowFunc = func() time.Time { return now }
+	m.benchRunner = func(_ context.Context, nodes []*node.Node, _ int, _ time.Duration) {
+		for _, n := range nodes {
+			n.Tested = true
+			n.LatencyMS = 22
+		}
+	}
+	got := m.refreshNodes(context.Background(), false)
+	if len(got) != 2 {
+		t.Fatalf("after restart refresh nodes = %d (%#v), want 2", len(got), got)
+	}
+
+	// Disabling history retention (NodeHistoryTTL < 0) drops historical nodes.
+	m.cfg.NodeHistoryTTL = -1
+	gotDisabled := m.refreshNodes(context.Background(), false)
+	if len(gotDisabled) != 1 || gotDisabled[0].HostName != "fresh-node" {
+		t.Fatalf("disabled TTL nodes = %#v, want only fresh-node", gotDisabled)
+	}
+}
+
+func TestRefreshRetainsVerifiedUDPHistoryAndProtectedCurrentNode(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(managerTestVPNGateCSVRows([]testCSVRow{
+			{host: "fresh-node", ip: "4.2.2.2", score: 7000, proto: "tcp"},
+		}))
+	}))
+	defer server.Close()
+
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	m := managerSourceTestConfig(t, server.URL)
+	m.cfg.NodeHistoryTTL = 6 * time.Hour
+	m.nowFunc = func() time.Time { return now }
+
+	udpAlive := &node.Node{
+		HostName:    "udp-verified",
+		IP:          "8.8.8.8",
+		Score:       8500,
+		RemoteHost:  "8.8.8.8",
+		RemotePort:  1194,
+		RemoteProto: "udp",
+		ConfigText:  "client\ndev tun\nproto udp\nremote 8.8.8.8 1194 udp\n",
+		Tested:      true,
+		LatencyMS:   0,
+		LastSeenAt:  now.Add(-time.Hour).Format(time.RFC3339),
+	}
+	activeNode := &node.Node{
+		HostName:    "active-node",
+		IP:          "1.1.1.1",
+		Score:       6000,
+		RemoteHost:  "1.1.1.1",
+		RemotePort:  1194,
+		RemoteProto: "udp",
+		ConfigText:  "client\ndev tun\nproto udp\nremote 1.1.1.1 1194 udp\n",
+		LastSeenAt:  now.Add(-24 * time.Hour).Format(time.RFC3339),
+	}
+	m.setCandidatePool([]*node.Node{udpAlive, activeNode})
+	m.setCurrent(activeNode)
+	// Simulate tunnel health verification on udpAlive.
+	m.markNodeAlive(udpAlive)
+
+	// TCP benchmark fails for both UDP nodes, succeeds for fresh TCP node.
+	m.benchRunner = func(_ context.Context, nodes []*node.Node, _ int, _ time.Duration) {
+		for _, n := range nodes {
+			n.Tested = true
+			if n.IP == "4.2.2.2" {
+				n.LatencyMS = 18
+			}
+		}
+	}
+
+	now = now.Add(2 * time.Hour)
+	got := m.refreshNodes(context.Background(), false)
+	byHost := make(map[string]*node.Node, len(got))
+	for _, n := range got {
+		byHost[n.HostName] = n
+	}
+	if len(got) != 3 || byHost["udp-verified"] == nil || byHost["active-node"] == nil || byHost["fresh-node"] == nil {
+		t.Fatalf("nodes = %#v, want fresh-node + udp-verified + active-node", got)
+	}
+	// udp-verified must not extend LastAliveAt on TCP timeout, so it expires after TTL.
+	now = now.Add(5 * time.Hour) // 7h since markNodeAlive
+	gotExpired := m.refreshNodes(context.Background(), false)
+	byHost = make(map[string]*node.Node, len(gotExpired))
+	for _, n := range gotExpired {
+		byHost[n.HostName] = n
+	}
+	if byHost["udp-verified"] != nil {
+		t.Fatalf("expired UDP node should have been evicted: %#v", gotExpired)
+	}
+	if byHost["active-node"] == nil || byHost["fresh-node"] == nil {
+		t.Fatalf("active-node and fresh-node must remain: %#v", gotExpired)
+	}
+}
+
+func TestRefreshRespectsMaxScanRowsWithFreshAndRetained(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(managerTestVPNGateCSVRows([]testCSVRow{
+			{host: "fresh-1", ip: "4.2.2.1", score: 5000, proto: "tcp"},
+			{host: "fresh-2", ip: "4.2.2.2", score: 4000, proto: "tcp"},
+		}))
+	}))
+	defer server.Close()
+
+	now := time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC)
+	m := managerSourceTestConfig(t, server.URL)
+	m.cfg.MaxScanRows = 3
+	m.cfg.NodeHistoryTTL = 6 * time.Hour
+	m.nowFunc = func() time.Time { return now }
+	m.setCandidatePool([]*node.Node{
+		{HostName: "hist-slow", IP: "8.8.8.8", Score: 9000, RemoteProto: "tcp", ConfigText: "cfg", Tested: true, LatencyMS: 100, LastAliveAt: now.Add(-time.Minute).Format(time.RFC3339)},
+		{HostName: "hist-fast", IP: "1.1.1.1", Score: 8000, RemoteProto: "tcp", ConfigText: "cfg", Tested: true, LatencyMS: 10, LastAliveAt: now.Add(-time.Minute).Format(time.RFC3339)},
+		{HostName: "hist-mid", IP: "9.9.9.9", Score: 8500, RemoteProto: "tcp", ConfigText: "cfg", Tested: true, LatencyMS: 50, LastAliveAt: now.Add(-time.Minute).Format(time.RFC3339)},
+	})
+	m.benchRunner = func(_ context.Context, nodes []*node.Node, _ int, _ time.Duration) {
+		lat := map[string]int{"4.2.2.1": 30, "4.2.2.2": 40, "8.8.8.8": 100, "1.1.1.1": 10, "9.9.9.9": 50}
+		for _, n := range nodes {
+			n.Tested = true
+			n.LatencyMS = lat[n.IP]
+		}
+	}
+
+	got := m.refreshNodes(context.Background(), false)
+	if len(got) != 3 {
+		t.Fatalf("nodes count = %d (%#v), want 3", len(got), got)
+	}
+	byHost := make(map[string]bool, len(got))
+	for _, n := range got {
+		byHost[n.HostName] = true
+	}
+	if !byHost["fresh-1"] || !byHost["fresh-2"] || !byHost["hist-fast"] {
+		t.Fatalf("selected nodes = %#v, want fresh-1, fresh-2, and lowest-latency retained hist-fast", byHost)
 	}
 }
 
@@ -780,5 +1082,174 @@ func TestRestoreAvailableBlacklistOnlyRestoresPassed(t *testing.T) {
 	persisted, err := m.store.LoadBlacklist()
 	if err != nil || len(persisted) != 1 || persisted["vpn-kr-1"].Reason != "test" {
 		t.Fatalf("persisted blacklist = %+v, err = %v", persisted, err)
+	}
+}
+
+func TestRefreshAggregatesBuiltinCSVAndDiscoveredOfficialMirrors(t *testing.T) {
+	official := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(managerTestVPNGateCSVRows([]testCSVRow{
+			{host: "official-a", ip: "8.8.8.8", score: 9000, proto: "tcp"},
+		}))
+	}))
+	defer official.Close()
+
+	discoveredMirror := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != mirrorAPIPath {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(managerTestVPNGateCSVRows([]testCSVRow{
+			{host: "discovered-b", ip: "1.1.1.1", score: 8500, proto: "tcp"},
+		}))
+	}))
+	defer discoveredMirror.Close()
+
+	builtinCSV := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/data/vpngate.csv" {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(managerTestVPNGateCSVRows([]testCSVRow{
+			{host: "csv-c", ip: "9.9.9.9", score: 8000, proto: "tcp"},
+			{host: "dup-low", ip: "8.8.8.8", score: 1000, proto: "tcp"},
+		}))
+	}))
+	defer builtinCSV.Close()
+
+	var sitesHitsMu sync.Mutex
+	sitesHits := 0
+	sitesPage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sitesHitsMu.Lock()
+		sitesHits++
+		sitesHitsMu.Unlock()
+		fmt.Fprintf(w, "<ul class='listBigArrow'><li><a href='%s/en/'>m1</a></li></ul>", discoveredMirror.URL)
+	}))
+	defer sitesPage.Close()
+
+	now := time.Date(2026, 12, 22, 1, 0, 0, 0, time.UTC)
+	m := managerSourceTestConfig(t, official.URL)
+	m.cfg.BuiltinMirrors = true
+	m.nowFunc = func() time.Time { return now }
+	m.officialSitesURL = sitesPage.URL
+	m.builtinCSVURLs = []string{builtinCSV.URL + "/data/vpngate.csv"}
+
+	got := m.refreshNodes(context.Background(), false)
+	if len(got) != 3 {
+		t.Fatalf("aggregated nodes = %d (%#v), want 3", len(got), got)
+	}
+	if got[0].HostName != "official-a" || got[1].HostName != "discovered-b" || got[2].HostName != "csv-c" {
+		t.Fatalf("nodes = [%s, %s, %s]", got[0].HostName, got[1].HostName, got[2].HostName)
+	}
+	status := m.VPNGateSourceStatus()
+	if len(status.Mirrors) != 0 {
+		t.Fatalf("user mirrors polluted with built-in sources: %#v", status.Mirrors)
+	}
+	if len(status.Attempts) != 3 {
+		t.Fatalf("attempts = %#v, want 3", status.Attempts)
+	}
+	if want := official.URL + " (+2)"; status.CurrentSource != want {
+		t.Fatalf("CurrentSource = %q, want %q", status.CurrentSource, want)
+	}
+
+	// Second refresh within cache TTL must reuse discovered mirrors without re-fetching sites.aspx.
+	now = now.Add(10 * time.Minute)
+	_ = m.refreshNodes(context.Background(), false)
+	sitesHitsMu.Lock()
+	hitsAfterCache := sitesHits
+	sitesHitsMu.Unlock()
+	if hitsAfterCache != 1 {
+		t.Fatalf("sites.aspx hits within TTL = %d, want 1", hitsAfterCache)
+	}
+
+	// Refresh after cache TTL expires must re-fetch sites.aspx.
+	now = now.Add(officialMirrorCacheTTL)
+	_ = m.refreshNodes(context.Background(), false)
+	sitesHitsMu.Lock()
+	hitsAfterExpire := sitesHits
+	sitesHitsMu.Unlock()
+	if hitsAfterExpire != 2 {
+		t.Fatalf("sites.aspx hits after TTL = %d, want 2", hitsAfterExpire)
+	}
+
+	// Disabling BuiltinMirrors skips both sites.aspx and built-in CSV feeds.
+	m.cfg.BuiltinMirrors = false
+	gotDisabled := m.refreshNodes(context.Background(), false)
+	statusDisabled := m.VPNGateSourceStatus()
+	if len(statusDisabled.Attempts) != 1 || statusDisabled.Attempts[0].URL != official.URL {
+		t.Fatalf("disabled BuiltinMirrors attempts = %#v, want only official", statusDisabled.Attempts)
+	}
+	if len(gotDisabled) == 0 || gotDisabled[0].HostName != "official-a" {
+		t.Fatalf("disabled BuiltinMirrors nodes = %#v", gotDisabled)
+	}
+}
+
+func TestDiscoverOfficialMirrorsBackoffAndKeepsCacheOnFailure(t *testing.T) {
+	var failMu sync.Mutex
+	fail := false
+	hits := 0
+	sitesPage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		failMu.Lock()
+		hits++
+		shouldFail := fail
+		failMu.Unlock()
+		if shouldFail {
+			http.Error(w, "down", http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write([]byte("<ul class='listBigArrow'><li><a href='http://150.40.105.5:32536/en/'>m1</a></li></ul>"))
+	}))
+	defer sitesPage.Close()
+
+	now := time.Date(2026, 12, 22, 2, 0, 0, 0, time.UTC)
+	m := managerSourceTestConfig(t, "http://127.0.0.1:1")
+	m.cfg.BuiltinMirrors = true
+	m.nowFunc = func() time.Time { return now }
+	m.officialSitesURL = sitesPage.URL
+
+	first := m.discoverOfficialMirrors(context.Background())
+	if len(first) != 1 || first[0] != "http://150.40.105.5:32536" {
+		t.Fatalf("first discovery = %#v", first)
+	}
+
+	// Expire cache and simulate sites.aspx outage: previously discovered mirrors stay usable and failure backs off.
+	now = now.Add(officialMirrorCacheTTL + time.Minute)
+	failMu.Lock()
+	fail = true
+	failMu.Unlock()
+
+	second := m.discoverOfficialMirrors(context.Background())
+	if len(second) != 1 || second[0] != "http://150.40.105.5:32536" {
+		t.Fatalf("cached fallback on outage = %#v", second)
+	}
+
+	// Within retry backoff window, sites.aspx is not hit again.
+	now = now.Add(time.Minute)
+	_ = m.discoverOfficialMirrors(context.Background())
+	failMu.Lock()
+	gotHits := hits
+	failMu.Unlock()
+	if gotHits != 2 {
+		t.Fatalf("hits during backoff = %d, want 2", gotHits)
+	}
+}
+
+func TestAppendBuiltinSourcesDeduplicatesAuthenticatedUserMirror(t *testing.T) {
+	base := buildSourceList("https://www.vpngate.net/api/iphone/", []string{"https://secret@mirror.example"})
+	got := appendBuiltinSources(
+		base,
+		[]string{"https://mirror.example", "http://150.40.105.5:32536"},
+		[]string{"https://raw.githubusercontent.com/example/repo/main/vpngate.csv"},
+	)
+	if len(got) != 4 {
+		t.Fatalf("sources = %#v, want 4", got)
+	}
+	if got[1].URL != "https://secret@mirror.example/api/iphone/" || got[1].Builtin {
+		t.Fatalf("user authenticated mirror altered or lost: %+v", got[1])
+	}
+	if got[2].URL != "http://150.40.105.5:32536/api/iphone/" || !got[2].Builtin {
+		t.Fatalf("discovered mirror = %+v", got[2])
+	}
+	if got[3].URL != "https://raw.githubusercontent.com/example/repo/main/vpngate.csv" || !got[3].Builtin {
+		t.Fatalf("builtin CSV = %+v", got[3])
 	}
 }
