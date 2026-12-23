@@ -88,6 +88,7 @@ func (m *Manager) lookupPurityIPs(ctx context.Context, ips []string) {
 	m.purityPending.Store(int32(len(pending)))
 	logx.Info("purity lookup started", "count", len(pending))
 
+	updatedAny := false
 	for i, ip := range pending {
 		if ctx.Err() != nil {
 			logx.Warn("purity lookup canceled", "done", i, "count", len(pending))
@@ -117,6 +118,7 @@ func (m *Manager) lookupPurityIPs(ctx context.Context, ips []string) {
 		} else {
 			rec.CheckedAt = checked
 			cache[ip] = rec
+			updatedAny = true
 			logx.Debug("purity lookup ok", "ip", ip, "source", rec.Source, "hosting", rec.Hosting)
 		}
 		if err := m.store.SavePurity(cache); err != nil {
@@ -128,6 +130,29 @@ func (m *Manager) lookupPurityIPs(ctx context.Context, ips []string) {
 		m.purityMu.Unlock()
 	}
 	logx.Info("purity lookup finished", "count", len(pending))
+	if updatedAny {
+		for _, s := range m.allSlots() {
+			if !s.isEnabled() {
+				continue
+			}
+			mode, _, _ := s.routeConfig()
+			if mode == "country" && s.currentNode() == nil {
+				s.notifyCandidates()
+			}
+		}
+	}
+}
+
+func (m *Manager) effectiveCountryCode(n *node.Node, cache map[string]purity.Record) string {
+	if n == nil {
+		return ""
+	}
+	if rec, ok := cache[n.IP]; ok && rec.Error == "" {
+		if cc := strings.ToUpper(strings.TrimSpace(rec.Country)); cc != "" {
+			return cc
+		}
+	}
+	return strings.ToUpper(strings.TrimSpace(n.CountryShort))
 }
 
 func uniqueNodeIPs(nodes []*node.Node) []string {

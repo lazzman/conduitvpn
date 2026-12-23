@@ -1106,9 +1106,63 @@ func TestOperatorSwitchBlacklistAndRestoreAPI(t *testing.T) {
 		`id="help-dialog"`,
 		`id="btn-copy-log"`,
 		`class="skip-link"`,
+		`id="filter-blacklist"`,
+		`id="btn-nodes-batch-restore"`,
+		`id="btn-recover-group-blacklist"`,
+		`id="blacklist-filter-text"`,
+		`id="blacklist-filter-country"`,
+		`id="blacklist-filter-scope"`,
 	} {
 		if !strings.Contains(string(page), want) {
 			t.Fatalf("index.html missing %q", want)
 		}
+	}
+}
+
+func TestAPINodesIncludesBlacklistMetadata(t *testing.T) {
+	s := testServer(t, false)
+	if err := s.store.SaveNodes([]*node.Node{
+		{HostName: "vpn-us-bl", IP: "50.53.114.137", CountryShort: "US"},
+		{HostName: "vpn-us-ok", IP: "103.215.74.106", CountryShort: "US"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.mgr.BlacklistHost("vpn-us-bl", "captcha"); err != nil {
+		t.Fatal(err)
+	}
+	w := httptest.NewRecorder()
+	s.apiNodes(w, httptest.NewRequest(http.MethodGet, "/api/nodes", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d body = %s", w.Code, w.Body.String())
+	}
+	var got []apiNode
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	byHost := map[string]apiNode{}
+	for _, item := range got {
+		byHost[item.HostName] = item
+	}
+	blItem := byHost["vpn-us-bl"]
+	if blItem.Blacklist == nil || blItem.Blacklist.Reason != "captcha" || blItem.Blacklist.Source != state.BlacklistSourceManual {
+		t.Fatalf("blacklisted node metadata = %+v", blItem.Blacklist)
+	}
+	if byHost["vpn-us-ok"].Blacklist != nil {
+		t.Fatalf("clean node should not have blacklist metadata: %+v", byHost["vpn-us-ok"].Blacklist)
+	}
+}
+
+func TestAPITestBlacklistScopedOptions(t *testing.T) {
+	s := testServer(t, false)
+	bad := httptest.NewRecorder()
+	s.apiTestBlacklist(bad, httptest.NewRequest(http.MethodPost, "/api/actions/test-blacklist", bytes.NewBufferString("{bad")))
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("bad JSON status = %d, want 400", bad.Code)
+	}
+
+	scoped := httptest.NewRecorder()
+	s.apiTestBlacklist(scoped, httptest.NewRequest(http.MethodPost, "/api/actions/test-blacklist", bytes.NewBufferString(`{"country":"US","in_pool_only":true}`)))
+	if scoped.Code != http.StatusAccepted {
+		t.Fatalf("scoped POST status = %d body = %s", scoped.Code, scoped.Body.String())
 	}
 }

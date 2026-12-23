@@ -1180,6 +1180,7 @@ func (m *Manager) markNodeAlive(n *node.Node) {
 		m.candidatePool = next
 	}
 	m.candidateMu.Unlock()
+	m.recordNodeVerifiedSuccess(n)
 }
 
 func (m *Manager) fetchTimeout() time.Duration {

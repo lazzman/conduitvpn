@@ -578,6 +578,12 @@ function renderState(snap, { fromNetwork = true } = {}) {
   if (blCurBtn) {
     blCurBtn.disabled = !(n && n.host_name);
   }
+  const recoverGroupBtn = $("btn-recover-group-blacklist");
+  if (recoverGroupBtn) {
+    const isAllBlacklisted = Boolean(inspected && inspected.enabled && !n && detail === "all candidates blacklisted");
+    recoverGroupBtn.hidden = !isAllBlacklisted;
+    recoverGroupBtn.disabled = !isAllBlacklisted;
+  }
 
   const healthBanner = $("health-banner");
   const healthText = $("health-banner-text");
@@ -891,6 +897,7 @@ async function restoreSingleBlacklistNode(host, triggerBtn) {
     }
     await Promise.all([
       $("blacklist-dialog")?.open ? loadBlacklistManager() : Promise.resolve(),
+      loadNodes(),
       apiFetch("./api/state").then((r) => r.ok ? r.json() : null).then((snap) => { if (snap) renderState(snap); }),
     ]);
     showToast(window.ConduitI18n.t("blacklist.restoredSingleToast", { host }), "ok");
@@ -933,7 +940,7 @@ async function blacklistNodeHost(host, triggerBtn, { confirmActive = false } = {
       const snap = await snapRes.json().catch(() => null);
       if (snap) renderState(snap);
     }
-    await loadRouteGroups();
+    await Promise.all([loadRouteGroups(), loadNodes()]);
     showToast(window.ConduitI18n.t("nodes.blacklistedToast", { host }), "ok", window.ConduitI18n.t("action.undo"), async () => {
       await restoreSingleBlacklistNode(host);
     });
@@ -956,18 +963,126 @@ if (blacklistCurBtn) {
     if (cur && cur.host_name) blacklistNodeHost(cur.host_name, blacklistCurBtn, { confirmActive: true });
   });
 }
+const recoverGroupBlBtn = $("btn-recover-group-blacklist");
+if (recoverGroupBlBtn) {
+  recoverGroupBlBtn.addEventListener("click", () => {
+    const grp = groupByID(activeGroupID);
+    if (grp && grp.mode === "fixed" && grp.node) {
+      const host = String(grp.node).trim();
+      openBlacklistDialog({ text: host, country: "", scope: "all", autoTest: true, hosts: [host] });
+      return;
+    }
+    const rawCountry = grp && grp.mode === "country"
+      ? String(grp.country || "").split(",").map((c) => c.trim().toUpperCase()).filter(Boolean).join(",")
+      : "";
+    openBlacklistDialog({ country: rawCountry, scope: "in_pool", autoTest: true, rawCountry });
+  });
+}
 
 /* ---- blacklist manager ---- */
 let blacklistEntries = {};
 let blacklistTest = { running: false, total: 0, completed: 0, results: [] };
 let blacklistPollTimer = null;
+let blacklistFilterText = "";
+let blacklistFilterCountry = "";
+let blacklistFilterScope = "all";
 const selectedBlacklistHosts = new Set();
 const selectedNodeHosts = new Set();
 
-function updateBlacklistSelectionUI() {
+const LEGACY_AUTO_BLACKLIST_PREFIXES = [
+  "tcp preflight failed",
+  "authentication failed",
+  "connect failed",
+  "handshake timeout",
+  "initial probe degraded",
+  "standby health degraded",
+  "standby stale probe failed",
+  "health degraded",
+  "probe failed",
+  "tunnel exited",
+  "openvpn exited",
+  "process exited",
+  "preserved tunnel exited",
+  "context deadline exceeded",
+  "context canceled",
+];
+
+function isManualBlacklistEntry(entry) {
+  if (!entry) return false;
+  const src = String(entry.source || "").trim().toLowerCase();
+  if (src) return src === "manual";
+  const reason = String(entry.reason || "").trim().toLowerCase();
+  if (!reason) return true;
+  return !LEGACY_AUTO_BLACKLIST_PREFIXES.some((prefix) => reason.startsWith(prefix));
+}
+
+function blacklistSourceLabel(entry) {
+  return window.ConduitI18n.t(isManualBlacklistEntry(entry) ? "blacklist.sourceManual" : "blacklist.sourceAuto");
+}
+
+function hasBlacklistFilter() {
+  return Boolean(blacklistFilterText.trim() || blacklistFilterCountry || blacklistFilterScope !== "all");
+}
+
+function getFilteredBlacklistData() {
+  const allEntries = Object.entries(blacklistEntries).sort(([a], [b]) => a.localeCompare(b));
+  const nodeByHost = new Map(nodes.map((n) => [n.host_name, n]));
+  const q = blacklistFilterText.trim().toLowerCase();
+  const wantedCountries = blacklistFilterCountry
+    ? new Set(blacklistFilterCountry.split(",").map((c) => c.trim().toUpperCase()).filter(Boolean))
+    : null;
+  const filtered = allEntries.filter(([host, entry]) => {
+    const n = nodeByHost.get(host);
+    if (blacklistFilterScope === "in_pool" && !n) return false;
+    if (blacklistFilterScope === "missing" && n) return false;
+    if (wantedCountries && wantedCountries.size > 0) {
+      const cc = n ? displayCountryCode(n) : "";
+      if (!wantedCountries.has(cc)) return false;
+    }
+    if (!q) return true;
+    const hay = [
+      host,
+      entry && entry.reason,
+      entry && entry.source,
+      n && n.ip,
+      n && displayCountryCode(n),
+      n && countryRegionName(displayCountryCode(n), n.country_long),
+    ].filter(Boolean).join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+  return { allEntries, filtered, nodeByHost };
+}
+
+function populateBlacklistCountryFilter(nodeByHost) {
+  const el = $("blacklist-filter-country");
+  if (!el) return;
+  const countries = {};
+  for (const host of Object.keys(blacklistEntries)) {
+    const n = nodeByHost.get(host);
+    if (!n) continue;
+    const cc = displayCountryCode(n);
+    if (cc) countries[cc] = countryRegionName(cc, n.country_long);
+  }
+  if (blacklistFilterCountry && !countries[blacklistFilterCountry]) {
+    const parts = blacklistFilterCountry.split(",").map((c) => c.trim().toUpperCase()).filter(Boolean);
+    if (parts.length > 1) {
+      countries[blacklistFilterCountry] = parts.map((c) => countryRegionName(c)).join(" / ");
+    } else if (parts.length === 1) {
+      countries[parts[0]] = countryRegionName(parts[0]);
+    }
+  }
+  blacklistFilterCountry = fillSelect(
+    "blacklist-filter-country",
+    Object.keys(countries).sort().map((code) => ({ value: code, label: code + " · " + countries[code] })),
+    blacklistFilterCountry,
+    window.ConduitI18n.t("nodes.allCountries")
+  );
+}
+
+function updateBlacklistSelectionUI(visibleHosts) {
   const btn = $("btn-blacklist-restore-selected");
   const allCb = $("blacklist-select-all");
-  const hosts = Object.keys(blacklistEntries);
+  const hosts = Array.isArray(visibleHosts) ? visibleHosts : Object.keys(blacklistEntries);
   for (const h of Array.from(selectedBlacklistHosts)) {
     if (!blacklistEntries[h]) selectedBlacklistHosts.delete(h);
   }
@@ -978,9 +1093,10 @@ function updateBlacklistSelectionUI() {
     btn.textContent = window.ConduitI18n.t("blacklist.restoreSelected", { count });
   }
   if (allCb) {
+    const visSelected = hosts.filter((h) => selectedBlacklistHosts.has(h)).length;
     allCb.disabled = hosts.length === 0;
-    allCb.checked = hosts.length > 0 && count === hosts.length;
-    allCb.indeterminate = count > 0 && count < hosts.length;
+    allCb.checked = hosts.length > 0 && visSelected === hosts.length;
+    allCb.indeterminate = visSelected > 0 && visSelected < hosts.length;
   }
 }
 
@@ -988,15 +1104,26 @@ function updateNodeSelectionUI(visibleHosts) {
   const bar = $("node-batch-bar");
   const cntEl = $("node-batch-count");
   const blBtn = $("btn-nodes-batch-blacklist");
+  const restoreBtn = $("btn-nodes-batch-restore");
   const allCb = $("node-select-all");
-  const validSet = new Set(nodes.map((n) => n.host_name));
+  const nodeByHost = new Map(nodes.map((n) => [n.host_name, n]));
   for (const h of Array.from(selectedNodeHosts)) {
-    if (!validSet.has(h)) selectedNodeHosts.delete(h);
+    if (!nodeByHost.has(h)) selectedNodeHosts.delete(h);
   }
   const count = selectedNodeHosts.size;
+  const selectedHosts = Array.from(selectedNodeHosts);
+  const blSelectedCount = selectedHosts.filter((h) => Boolean(nodeByHost.get(h)?.blacklist)).length;
+  const activeSelectedCount = count - blSelectedCount;
   if (bar) bar.hidden = count === 0;
   if (cntEl) cntEl.textContent = window.ConduitI18n.t("nodes.selectedCount", { count });
-  if (blBtn) blBtn.textContent = window.ConduitI18n.t("nodes.blacklistSelected", { count });
+  if (blBtn) {
+    blBtn.hidden = activeSelectedCount === 0;
+    blBtn.textContent = window.ConduitI18n.t("nodes.blacklistSelected", { count: activeSelectedCount });
+  }
+  if (restoreBtn) {
+    restoreBtn.hidden = blSelectedCount === 0;
+    restoreBtn.textContent = window.ConduitI18n.t("nodes.restoreSelected", { count: blSelectedCount });
+  }
   if (allCb && Array.isArray(visibleHosts)) {
     const visSelected = visibleHosts.filter((h) => selectedNodeHosts.has(h)).length;
     allCb.disabled = visibleHosts.length === 0;
@@ -1016,30 +1143,39 @@ function formatBlacklistTime(value) {
 
 function renderBlacklistManager() {
   const tbody = document.querySelector("#blacklist-table tbody");
-  const entries = Object.entries(blacklistEntries).sort(([a], [b]) => a.localeCompare(b));
+  const { allEntries, filtered: entries, nodeByHost } = getFilteredBlacklistData();
+  populateBlacklistCountryFilter(nodeByHost);
+  const clearBtn = $("btn-blacklist-clear-filters");
+  if (clearBtn) clearBtn.hidden = !hasBlacklistFilter();
   const resultByHost = new Map((blacklistTest.results || []).map((r) => [r.host, r]));
-  const nodeByHost = new Map(nodes.map((n) => [n.host_name, n]));
   const completed = blacklistTest.completed || 0;
-  const total = blacklistTest.total || entries.length;
+  const hasTestRun = Boolean(blacklistTest.running || blacklistTest.started_at || blacklistTest.finished_at);
+  const total = hasTestRun && Number.isFinite(blacklistTest.total) ? blacklistTest.total : allEntries.length;
   $("blacklist-progress").textContent = blacklistTest.running
     ? window.ConduitI18n.t("blacklist.progressRunning", { completed, total })
     : (blacklistTest.started_at ? window.ConduitI18n.t("blacklist.progressDone", { completed, total }) : (total ? window.ConduitI18n.t("blacklist.notTested") : window.ConduitI18n.t("blacklist.quarantinedCount", { count: 0 })));
 
+  const filteredActive = hasBlacklistFilter();
   $("btn-blacklist-test").disabled = blacklistTest.running || entries.length === 0;
-  $("btn-blacklist-test").textContent = window.ConduitI18n.t(blacklistTest.running ? "blacklist.testing" : "blacklist.test");
-  const passed = entries.filter(([host]) => resultByHost.get(host)?.status === "passed").length;
+  $("btn-blacklist-test").textContent = blacklistTest.running
+    ? window.ConduitI18n.t("blacklist.testing")
+    : (filteredActive
+      ? window.ConduitI18n.t("blacklist.testFiltered", { count: entries.length })
+      : window.ConduitI18n.t("blacklist.test"));
+  const passed = allEntries.filter(([host]) => resultByHost.get(host)?.status === "passed").length;
   $("btn-blacklist-restore").disabled = blacklistTest.running || passed === 0;
 
+  const visibleHosts = entries.map(([host]) => host);
   tbody.replaceChildren();
   if (entries.length === 0) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
     td.colSpan = 7;
     td.className = "empty-note";
-    td.textContent = window.ConduitI18n.t("blacklist.emptyDetail");
+    td.textContent = window.ConduitI18n.t(allEntries.length > 0 && filteredActive ? "blacklist.filterEmpty" : "blacklist.emptyDetail");
     tr.appendChild(td);
     tbody.appendChild(tr);
-    updateBlacklistSelectionUI();
+    updateBlacklistSelectionUI(visibleHosts);
     return;
   }
   const cell = (className, value, title = "", labelKey = "") => {
@@ -1061,18 +1197,26 @@ function renderBlacklistManager() {
     cb.addEventListener("change", () => {
       if (cb.checked) selectedBlacklistHosts.add(host);
       else selectedBlacklistHosts.delete(host);
-      updateBlacklistSelectionUI();
+      updateBlacklistSelectionUI(visibleHosts);
     });
     selTd.appendChild(cb);
     tr.appendChild(selTd);
     const n = nodeByHost.get(host);
+    const cc = n ? displayCountryCode(n) : "";
     const nodeText = n
-      ? `${countryRegionName(n.country_short, n.country_long) || "—"} · ${n.ip || "—"}`
+      ? `${countryRegionName(cc, n.country_long) || "—"} · ${n.ip || "—"}`
       : window.ConduitI18n.t("blacklist.nodeMissing");
     const result = resultByHost.get(host) || { status: "pending" };
     const label = window.ConduitI18n.t(`blacklist.${result.status || "unknown"}`);
     const detail = result.code ? window.ConduitI18n.errorMessage(result) : label;
-    tr.appendChild(cell("host-cell cell-primary", host, host));
+    const hostTd = cell("host-cell cell-primary", "", host);
+    const hostSpan = document.createElement("span");
+    hostSpan.textContent = host;
+    const srcTag = document.createElement("span");
+    srcTag.className = "blacklist-source-tag";
+    srcTag.textContent = blacklistSourceLabel(entry);
+    hostTd.append(hostSpan, srcTag);
+    tr.appendChild(hostTd);
     tr.appendChild(cell("ip-cell", nodeText, nodeText, "blacklist.node"));
     tr.appendChild(cell("", entry.reason || "—", entry.reason || "", "blacklist.reason"));
     tr.appendChild(cell("mono", formatBlacklistTime(entry.marked_at), "", "blacklist.time"));
@@ -1089,7 +1233,7 @@ function renderBlacklistManager() {
     tr.appendChild(actTd);
     tbody.appendChild(tr);
   }
-  updateBlacklistSelectionUI();
+  updateBlacklistSelectionUI(visibleHosts);
 }
 
 async function loadBlacklistManager() {
@@ -1120,7 +1264,39 @@ async function loadBlacklistManager() {
   }
 }
 
-function openBlacklistDialog() {
+async function startBlacklistVerification(opts = null) {
+  const btn = $("btn-blacklist-test");
+  if (btn) btn.disabled = true;
+  try {
+    const fetchInit = { method: "POST" };
+    if (opts && ((Array.isArray(opts.hosts) && opts.hosts.length > 0) || opts.country || opts.in_pool_only)) {
+      fetchInit.headers = { "Content-Type": "application/json" };
+      fetchInit.body = JSON.stringify(opts);
+    }
+    const response = await apiFetch("./api/actions/test-blacklist", fetchInit);
+    const body = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      showToast(apiErrorText(body, "blacklist.testFailed"), "err");
+      return;
+    }
+    await loadBlacklistManager();
+  } catch (_) {
+    showToast(window.ConduitI18n.t("errors.network"), "err");
+  } finally {
+    const { filtered } = getFilteredBlacklistData();
+    if (btn) btn.disabled = blacklistTest.running || filtered.length === 0;
+  }
+}
+
+async function openBlacklistDialog(preset = null) {
+  if (preset && typeof preset === "object") {
+    blacklistFilterText = preset.text || "";
+    blacklistFilterCountry = preset.country || "";
+    blacklistFilterScope = preset.scope || "all";
+    if ($("blacklist-filter-text")) $("blacklist-filter-text").value = blacklistFilterText;
+    if ($("blacklist-filter-country")) $("blacklist-filter-country").value = blacklistFilterCountry;
+    if ($("blacklist-filter-scope")) $("blacklist-filter-scope").value = blacklistFilterScope;
+  }
   const dialog = $("blacklist-dialog");
   dialog.showModal();
   requestAnimationFrame(() => {
@@ -1128,18 +1304,58 @@ function openBlacklistDialog() {
     if (btn && !btn.disabled) btn.focus();
     else $("btn-blacklist-close")?.focus();
   });
-  loadBlacklistManager();
+  await loadBlacklistManager();
+  if (preset && preset.autoTest && !blacklistTest.running) {
+    if (Array.isArray(preset.hosts) && preset.hosts.length > 0) {
+      await startBlacklistVerification({ hosts: preset.hosts });
+    } else {
+      const opts = { in_pool_only: true };
+      if (preset.rawCountry) opts.country = preset.rawCountry;
+      else if (preset.country) opts.country = preset.country;
+      await startBlacklistVerification(opts);
+    }
+  }
 }
-if ($("btn-blacklist")) $("btn-blacklist").addEventListener("click", openBlacklistDialog);
-if ($("btn-blacklist-nodes")) $("btn-blacklist-nodes").addEventListener("click", openBlacklistDialog);
+if ($("btn-blacklist")) $("btn-blacklist").addEventListener("click", () => openBlacklistDialog());
+if ($("btn-blacklist-nodes")) $("btn-blacklist-nodes").addEventListener("click", () => openBlacklistDialog());
 $("btn-blacklist-retry").addEventListener("click", loadBlacklistManager);
+if ($("blacklist-filter-text")) {
+  $("blacklist-filter-text").addEventListener("input", (e) => {
+    blacklistFilterText = e.target.value || "";
+    renderBlacklistManager();
+  });
+}
+if ($("blacklist-filter-country")) {
+  $("blacklist-filter-country").addEventListener("change", (e) => {
+    blacklistFilterCountry = e.target.value || "";
+    renderBlacklistManager();
+  });
+}
+if ($("blacklist-filter-scope")) {
+  $("blacklist-filter-scope").addEventListener("change", (e) => {
+    blacklistFilterScope = e.target.value || "all";
+    renderBlacklistManager();
+  });
+}
+if ($("btn-blacklist-clear-filters")) {
+  $("btn-blacklist-clear-filters").addEventListener("click", () => {
+    blacklistFilterText = "";
+    blacklistFilterCountry = "";
+    blacklistFilterScope = "all";
+    if ($("blacklist-filter-text")) $("blacklist-filter-text").value = "";
+    if ($("blacklist-filter-country")) $("blacklist-filter-country").value = "";
+    if ($("blacklist-filter-scope")) $("blacklist-filter-scope").value = "all";
+    renderBlacklistManager();
+  });
+}
 
 $("btn-blacklist-close").addEventListener("click", () => $("blacklist-dialog").close());
 if ($("btn-blacklist-done")) $("btn-blacklist-done").addEventListener("click", () => $("blacklist-dialog").close());
 if ($("blacklist-select-all")) {
   $("blacklist-select-all").addEventListener("change", (e) => {
-    if (e.target.checked) Object.keys(blacklistEntries).forEach((h) => selectedBlacklistHosts.add(h));
-    else selectedBlacklistHosts.clear();
+    const { filtered } = getFilteredBlacklistData();
+    if (e.target.checked) filtered.forEach(([h]) => selectedBlacklistHosts.add(h));
+    else filtered.forEach(([h]) => selectedBlacklistHosts.delete(h));
     renderBlacklistManager();
   });
 }
@@ -1150,22 +1366,42 @@ if ($("btn-blacklist-restore-selected")) {
     const btn = $("btn-blacklist-restore-selected");
     btn.disabled = true;
     let restoredCount = 0;
-    for (const host of hosts) {
-      try {
-        const r = await apiFetch("./api/actions/restore-blacklist-node", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ host }),
-        });
-        if (r.ok) { restoredCount++; selectedBlacklistHosts.delete(host); }
-      } catch (_) {}
+    let failedCount = 0;
+    let lastErrBody = null;
+    try {
+      for (const host of hosts) {
+        try {
+          const r = await apiFetch("./api/actions/restore-blacklist-node", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ host }),
+          });
+          if (r.ok) {
+            restoredCount++;
+            selectedBlacklistHosts.delete(host);
+          } else {
+            failedCount++;
+            lastErrBody = await r.json().catch(() => null);
+          }
+        } catch (_) {
+          failedCount++;
+        }
+      }
+      await Promise.all([
+        loadNodes(),
+        apiFetch("./api/state").then((r) => r.ok ? r.json() : null).then((snap) => { if (snap) renderState(snap); }),
+      ]);
+      await loadBlacklistManager();
+      if (restoredCount > 0 && failedCount === 0) {
+        showToast(window.ConduitI18n.t("blacklist.restoredBatchToast", { count: restoredCount }), "ok");
+      } else if (restoredCount > 0 && failedCount > 0) {
+        showToast(window.ConduitI18n.t("blacklist.restoredPartialToast", { done: restoredCount, failed: failedCount }), "err");
+      } else if (failedCount > 0) {
+        showToast(lastErrBody ? apiErrorText(lastErrBody, "blacklist.restoreFailed") : window.ConduitI18n.t("blacklist.restoreFailed"), "err");
+      }
+    } finally {
+      btn.disabled = blacklistTest.running || selectedBlacklistHosts.size === 0;
     }
-    await Promise.all([
-      loadBlacklistManager(),
-      apiFetch("./api/state").then((r) => r.ok ? r.json() : null).then((snap) => { if (snap) renderState(snap); }),
-    ]);
-    if (restoredCount > 0) showToast(window.ConduitI18n.t("blacklist.restoredBatchToast", { count: restoredCount }), "ok");
-    btn.disabled = false;
   });
 }
 $("blacklist-dialog").addEventListener("close", () => {
@@ -1174,20 +1410,11 @@ $("blacklist-dialog").addEventListener("close", () => {
 });
 
 $("btn-blacklist-test").addEventListener("click", async () => {
-  const btn = $("btn-blacklist-test");
-  btn.disabled = true;
-  try {
-    const response = await apiFetch("./api/actions/test-blacklist", { method: "POST" });
-    const body = await response.json().catch(() => ({}));
-    if (!response.ok) {
-      showToast(apiErrorText(body, "blacklist.testFailed"), "err");
-      return;
-    }
-    await loadBlacklistManager();
-  } catch (_) {
-    showToast(window.ConduitI18n.t("errors.network"), "err");
-  } finally {
-    btn.disabled = blacklistTest.running || Object.keys(blacklistEntries).length === 0;
+  if (hasBlacklistFilter()) {
+    const { filtered } = getFilteredBlacklistData();
+    await startBlacklistVerification({ hosts: filtered.map(([host]) => host) });
+  } else {
+    await startBlacklistVerification();
   }
 });
 
@@ -1459,6 +1686,7 @@ let filterText = "";
 let filterCountry = "";
 let filterSource = "";
 let filterAttr = "";
+let filterBlacklist = "";
 
 function countryRegionName(countryShort, fallback) {
   return window.ConduitI18n.regionName(countryShort, fallback || "");
@@ -1512,7 +1740,12 @@ function fillSelect(id, options, selected, allLabel) {
   const el = $(id);
   if (!el) return selected;
   const sig = allLabel + "|" + options.map((opt) => `${opt.value}:${opt.label}`).join("|");
-  if (el.dataset.sig === sig || document.activeElement === el) {
+  if (document.activeElement === el) {
+    return el.value;
+  }
+  if (el.dataset.sig === sig) {
+    const desired = selected && options.some((opt) => opt.value === selected) ? selected : "";
+    if (el.value !== desired) el.value = desired;
     return el.value;
   }
   const previous = selected;
@@ -1577,8 +1810,8 @@ function sortValue(n) {
 }
 
 function loadNodes() {
-  if (sessionExpired) return;
-  apiFetch("./api/nodes")
+  if (sessionExpired) return Promise.resolve();
+  return apiFetch("./api/nodes")
     .then((r) => (r.ok ? r.json() : null))
     .then((list) => {
       if (!Array.isArray(list)) return;
@@ -1586,6 +1819,9 @@ function loadNodes() {
       populateNodeFilters();
       renderTable();
       populateRouteSelects();
+      if ($("blacklist-dialog")?.open) {
+        renderBlacklistManager();
+      }
     })
     .catch(() => {});
 }
@@ -1594,7 +1830,7 @@ function loadNodes() {
 function countryCountsFromNodes() {
   const counts = {};
   for (const n of nodes) {
-    const cc = String(n.country_short || "").trim().toUpperCase();
+    const cc = displayCountryCode(n);
     if (cc) counts[cc] = (counts[cc] || 0) + 1;
   }
   return counts;
@@ -1719,7 +1955,7 @@ let lastNodeTableSig = "";
 function syncClearNodeFiltersButton() {
   const btn = $("btn-clear-node-filters");
   if (!btn) return;
-  const hasFilter = Boolean(filterText || filterCountry || filterSource || filterAttr);
+  const hasFilter = Boolean(filterText || filterCountry || filterSource || filterAttr || filterBlacklist);
   btn.hidden = !hasFilter;
 }
 
@@ -1740,6 +1976,8 @@ function renderTable(force = false) {
     if (filterCountry && cc !== filterCountry) return false;
     if (filterSource && sourceKey(n) !== filterSource) return false;
     if (filterAttr && attrList(n).indexOf(filterAttr) < 0) return false;
+    if (filterBlacklist === "active" && n.blacklist) return false;
+    if (filterBlacklist === "blacklisted" && !n.blacklist) return false;
     if (!q) return true;
     const hay = [
       n.host_name, n.ip, n.country_short, n.country_long, n.remote_proto, cc,
@@ -1763,11 +2001,12 @@ function renderTable(force = false) {
   const lockedHost = lockGrp && lockGrp.mode === "fixed" ? (lockGrp.node || "") : "";
 
   const tbody = document.querySelector("#node-table tbody");
-  const sig = `${sortKey}:${sortDir}:${q}:${filterCountry}:${filterSource}:${filterAttr}:${currentHost}:${lockedHost}:` +
+  const sig = `${sortKey}:${sortDir}:${q}:${filterCountry}:${filterSource}:${filterAttr}:${filterBlacklist}:${currentHost}:${lockedHost}:` +
     rows.map((n) => {
       const p = purityOf(n);
       const puritySig = p ? `${p.status || ""}:${p.country || ""}:${p.hosting ? 1 : 0}:${p.postal || ""}:${p.city || ""}:${p.region || ""}` : "";
-      return `${n.host_name}:${n.tested ? 1 : 0}:${n.latency_ms}:${n.ip || ""}:${n.remote_proto || ""}:${n.country_short || ""}:${n.score}:${n.ping}:${sourceKey(n)}:${attrList(n).join(",")}:${puritySig}`;
+      const blSig = n.blacklist ? `1:${n.blacklist.source || ""}:${n.blacklist.reason || ""}` : "0";
+      return `${n.host_name}:${n.tested ? 1 : 0}:${n.latency_ms}:${n.ip || ""}:${n.remote_proto || ""}:${n.country_short || ""}:${n.score}:${n.ping}:${sourceKey(n)}:${attrList(n).join(",")}:${puritySig}:${blSig}`;
     }).join("|");
   if (!force && sig === lastNodeTableSig) return;
 
@@ -1786,7 +2025,7 @@ function renderTable(force = false) {
     const wrap = document.createElement("div");
     wrap.className = "empty-state-row";
     const msg = document.createElement("span");
-    const hasFilter = Boolean(filterText || filterCountry || filterSource || filterAttr);
+    const hasFilter = Boolean(filterText || filterCountry || filterSource || filterAttr || filterBlacklist);
     msg.textContent = window.ConduitI18n.t(hasFilter && nodes.length > 0 ? "nodes.filterEmpty" : "nodes.empty");
     wrap.appendChild(msg);
     if (hasFilter) {
@@ -1825,10 +2064,12 @@ function renderTable(force = false) {
     const countryTitle = vgCode && vgCode !== countryCode ? country + " · VPNGate " + vgCode : country;
     const isCurrent = Boolean(currentHost && n.host_name === currentHost);
     const isLocked = Boolean(lockedHost && n.host_name === lockedHost);
+    const blEntry = n.blacklist || null;
     const tr = document.createElement("tr");
     tr.dataset.host = n.host_name || "";
     if (isLocked) tr.classList.add("is-locked-node");
     else if (isCurrent) tr.classList.add("is-current-node");
+    else if (blEntry) tr.classList.add("is-blacklisted-node");
 
     const cell = (className, value, title, labelKey) => {
       const td = document.createElement("td");
@@ -1905,6 +2146,16 @@ function renderTable(force = false) {
       badge.textContent = window.ConduitI18n.t("nodes.lockedBadge");
       hostLine.appendChild(badge);
     }
+    if (blEntry) {
+      const badge = document.createElement("span");
+      badge.className = "node-state-badge is-bl";
+      badge.textContent = window.ConduitI18n.t("nodes.blacklistedBadge");
+      badge.title = window.ConduitI18n.t("nodes.blacklistedTip", {
+        source: blacklistSourceLabel(blEntry),
+        reason: blEntry.reason || "—",
+      });
+      hostLine.appendChild(badge);
+    }
     const ipSub = document.createElement("span");
     ipSub.className = "cell-sub-meta mono";
     ipSub.textContent = n.ip || "—";
@@ -1955,10 +2206,19 @@ function renderTable(force = false) {
     lock.textContent = window.ConduitI18n.t(isLocked ? "nodes.unlock" : "nodes.lock");
     const blBtn = document.createElement("button");
     blBtn.type = "button";
-    blBtn.className = "btn btn-ghost btn-xs btn-danger-ghost btn-node-blacklist";
     blBtn.dataset.host = n.host_name || "";
-    blBtn.title = window.ConduitI18n.t("action.blacklistNodeTitle");
-    blBtn.textContent = window.ConduitI18n.t("action.blacklistNode");
+    if (blEntry) {
+      blBtn.className = "btn btn-ghost btn-xs btn-node-restore";
+      blBtn.title = window.ConduitI18n.t("nodes.blacklistedTip", {
+        source: blacklistSourceLabel(blEntry),
+        reason: blEntry.reason || "—",
+      });
+      blBtn.textContent = window.ConduitI18n.t("action.restoreNode");
+    } else {
+      blBtn.className = "btn btn-ghost btn-xs btn-danger-ghost btn-node-blacklist";
+      blBtn.title = window.ConduitI18n.t("action.blacklistNodeTitle");
+      blBtn.textContent = window.ConduitI18n.t("action.blacklistNode");
+    }
     actWrap.append(lock, blBtn);
     action.appendChild(actWrap);
     tr.appendChild(action);
@@ -1986,6 +2246,9 @@ function renderTable(force = false) {
   tbody.querySelectorAll(".btn-node-blacklist").forEach((btn) => {
     btn.addEventListener("click", () => blacklistNodeHost(btn.dataset.host, btn));
   });
+  tbody.querySelectorAll(".btn-node-restore").forEach((btn) => {
+    btn.addEventListener("click", () => restoreSingleBlacklistNode(btn.dataset.host, btn));
+  });
   if (focusedHost) {
     const targetBtn = tbody.querySelector(`.btn-lock[data-host="${CSS.escape(focusedHost)}"]`);
     if (targetBtn) targetBtn.focus();
@@ -1997,10 +2260,12 @@ function clearNodeFilters() {
   filterCountry = "";
   filterSource = "";
   filterAttr = "";
+  filterBlacklist = "";
   $("node-filter").value = "";
   $("filter-country").value = "";
   $("filter-source").value = "";
   $("filter-attr").value = "";
+  if ($("filter-blacklist")) $("filter-blacklist").value = "";
   renderTable(true);
 }
 
@@ -2043,11 +2308,14 @@ $("node-filter").addEventListener("input", (e) => {
   filterText = e.target.value;
   renderTable();
 });
-["filter-country", "filter-source", "filter-attr"].forEach((id) => {
-  $(id).addEventListener("change", (e) => {
+["filter-country", "filter-source", "filter-attr", "filter-blacklist"].forEach((id) => {
+  const el = $(id);
+  if (!el) return;
+  el.addEventListener("change", (e) => {
     if (id === "filter-country") filterCountry = e.target.value;
     if (id === "filter-source") filterSource = e.target.value;
     if (id === "filter-attr") filterAttr = e.target.value;
+    if (id === "filter-blacklist") filterBlacklist = e.target.value;
     renderTable();
   });
 });
@@ -4751,7 +5019,8 @@ if ($("btn-nodes-batch-clear")) {
 }
 if ($("btn-nodes-batch-blacklist")) {
   $("btn-nodes-batch-blacklist").addEventListener("click", async () => {
-    const hosts = Array.from(selectedNodeHosts);
+    const nodeByHost = new Map(nodes.map((n) => [n.host_name, n]));
+    const hosts = Array.from(selectedNodeHosts).filter((h) => !nodeByHost.get(h)?.blacklist);
     if (hosts.length === 0) return;
     const liveHits = hosts.filter((h) => routeGroups.some((g) => g.enabled && g.current_node && g.current_node.host_name === h));
     if (liveHits.length > 0) {
@@ -4779,11 +5048,59 @@ if ($("btn-nodes-batch-blacklist")) {
     }
     await Promise.all([
       loadRouteGroups(),
+      loadNodes(),
       apiFetch("./api/state").then((r) => r.ok ? r.json() : null).then((snap) => { if (snap) renderState(snap); }),
     ]);
     renderTable(true);
     if (done > 0) showToast(window.ConduitI18n.t("nodes.blacklistedBatchToast", { count: done }), "ok");
     btn.disabled = false;
+  });
+}
+if ($("btn-nodes-batch-restore")) {
+  $("btn-nodes-batch-restore").addEventListener("click", async () => {
+    const nodeByHost = new Map(nodes.map((n) => [n.host_name, n]));
+    const hosts = Array.from(selectedNodeHosts).filter((h) => Boolean(nodeByHost.get(h)?.blacklist));
+    if (hosts.length === 0) return;
+    const btn = $("btn-nodes-batch-restore");
+    btn.disabled = true;
+    let done = 0;
+    let failed = 0;
+    let lastErrBody = null;
+    try {
+      for (const host of hosts) {
+        try {
+          const r = await apiFetch("./api/actions/restore-blacklist-node", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ host }),
+          });
+          if (r.ok) {
+            done++;
+            selectedNodeHosts.delete(host);
+          } else {
+            failed++;
+            lastErrBody = await r.json().catch(() => null);
+          }
+        } catch (_) {
+          failed++;
+        }
+      }
+      await Promise.all([
+        loadNodes(),
+        loadRouteGroups(),
+        apiFetch("./api/state").then((r) => r.ok ? r.json() : null).then((snap) => { if (snap) renderState(snap); }),
+      ]);
+      renderTable(true);
+      if (done > 0 && failed === 0) {
+        showToast(window.ConduitI18n.t("blacklist.restoredBatchToast", { count: done }), "ok");
+      } else if (done > 0 && failed > 0) {
+        showToast(window.ConduitI18n.t("blacklist.restoredPartialToast", { done, failed }), "err");
+      } else if (failed > 0) {
+        showToast(lastErrBody ? apiErrorText(lastErrBody, "blacklist.restoreFailed") : window.ConduitI18n.t("blacklist.restoreFailed"), "err");
+      }
+    } finally {
+      btn.disabled = false;
+    }
   });
 }
 

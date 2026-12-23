@@ -404,7 +404,7 @@ func (s *tunnelSlot) raceDialCandidates(ctx context.Context, candidates []*node.
 				if cand == nil {
 					continue
 				}
-				if s.mgr.isBlacklisted(cand) && !s.isFixedNode(cand) {
+				if s.isCandidateBlocked(cand) {
 					continue
 				}
 
@@ -805,7 +805,7 @@ func (s *tunnelSlot) hasReadyStandbyExcluding(excludeHost string) bool {
 	if excludeHost != "" && sb.node.HostName == excludeHost {
 		return false
 	}
-	if s.mgr.isBlacklisted(sb.node) {
+	if s.mgr.isBlacklisted(sb.node) || s.mgr.isCoolingDown(sb.node) {
 		return false
 	}
 	if sb.tun != nil && !sb.tun.Running() {
@@ -881,7 +881,7 @@ func (s *tunnelSlot) ensureStandbyWarmer(ctx context.Context, excludeHost string
 	s.standbyMu.Lock()
 	if s.standbyCancel != nil {
 		samePolicy := s.standbyRouteKey == routeKey && s.standbyExclude == excludeHost
-		standbyValid := s.standby == nil || (s.standby.routeKey == routeKey && s.standby.node != nil && s.standby.node.HostName != excludeHost && !s.mgr.isBlacklisted(s.standby.node))
+		standbyValid := s.standby == nil || (s.standby.routeKey == routeKey && s.standby.node != nil && s.standby.node.HostName != excludeHost && !s.mgr.isBlacklisted(s.standby.node) && !s.mgr.isCoolingDown(s.standby.node))
 		if samePolicy && standbyValid {
 			s.standbyMu.Unlock()
 			return
@@ -971,7 +971,7 @@ func (s *tunnelSlot) runStandbyWarmer(ctx context.Context, routeKey, excludeHost
 			s.stopTunnelAsync(winner.tun)
 			return
 		}
-		if s.mgr.isBlacklisted(winner.node) {
+		if s.mgr.isBlacklisted(winner.node) || s.mgr.isCoolingDown(winner.node) {
 			s.stopTunnelAsync(winner.tun)
 			continue
 		}
@@ -1107,7 +1107,7 @@ func (s *tunnelSlot) tryPromoteStandby(ctx context.Context, excludeHosts map[str
 		}
 	}
 
-	if sb.routeKey != s.routeKey() || excludeHosts[sb.node.HostName] || s.mgr.isBlacklisted(sb.node) {
+	if sb.routeKey != s.routeKey() || excludeHosts[sb.node.HostName] || s.mgr.isBlacklisted(sb.node) || s.mgr.isCoolingDown(sb.node) {
 		discard()
 		return nil, false, nil
 	}

@@ -973,15 +973,17 @@ func (s *Server) apiNodes(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	cache, _ := s.store.LoadPurity()
-	writeJSON(w, http.StatusOK, attachPurity(nodes, cache))
+	blacklist, _ := s.store.LoadBlacklist()
+	writeJSON(w, http.StatusOK, attachNodeMetadata(nodes, cache, blacklist))
 }
 
 type apiNode struct {
 	node.Node
-	Purity *purity.Info `json:"purity,omitempty"`
+	Purity    *purity.Info          `json:"purity,omitempty"`
+	Blacklist *state.BlacklistEntry `json:"blacklist,omitempty"`
 }
 
-func attachPurity(nodes []*node.Node, cache map[string]purity.Record) []apiNode {
+func attachNodeMetadata(nodes []*node.Node, cache map[string]purity.Record, blacklist map[string]state.BlacklistEntry) []apiNode {
 	if cache == nil {
 		cache = map[string]purity.Record{}
 	}
@@ -997,6 +999,10 @@ func attachPurity(nodes []*node.Node, cache map[string]purity.Record) []apiNode 
 		} else {
 			info := purity.PendingInfo()
 			view.Purity = &info
+		}
+		if entry, ok := blacklist[n.HostName]; ok {
+			copied := entry
+			view.Blacklist = &copied
 		}
 		out = append(out, view)
 	}
@@ -1130,7 +1136,14 @@ func (s *Server) apiTestBlacklist(w http.ResponseWriter, r *http.Request) {
 	case http.MethodGet:
 		writeJSON(w, http.StatusOK, s.mgr.BlacklistTestStatus())
 	case http.MethodPost:
-		if err := s.mgr.StartBlacklistTest(); err != nil {
+		var opts manager.BlacklistTestOptions
+		if r.Body != nil {
+			if err := decodeJSONLimit(w, r, &opts, 64<<10); err != nil && !errors.Is(err, io.EOF) {
+				writeAPIError(w, http.StatusBadRequest, "invalid_json", "bad json")
+				return
+			}
+		}
+		if err := s.mgr.StartBlacklistTestWithOptions(opts); err != nil {
 			if errors.Is(err, manager.ErrBlacklistTestRunning) {
 				writeAPIError(w, http.StatusConflict, "blacklist_test_running", "黑名单验证正在进行")
 				return

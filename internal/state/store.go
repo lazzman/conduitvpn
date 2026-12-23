@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"strings"
 	"unicode/utf8"
 
 	"conduitvpn/internal/node"
@@ -141,6 +142,49 @@ func (s *Store) LoadPurity() (map[string]purity.Record, error) {
 type BlacklistEntry struct {
 	Reason   string `json:"reason"`
 	MarkedAt string `json:"marked_at"`
+	Source   string `json:"source,omitempty"`
+}
+
+const (
+	BlacklistSourceAuto   = "auto"
+	BlacklistSourceManual = "manual"
+)
+
+func (e BlacklistEntry) IsManual() bool {
+	src := strings.TrimSpace(e.Source)
+	if src != "" {
+		return strings.EqualFold(src, BlacklistSourceManual)
+	}
+	return !isLegacyAutoBlacklistReason(e.Reason)
+}
+
+func isLegacyAutoBlacklistReason(reason string) bool {
+	lower := strings.ToLower(strings.TrimSpace(reason))
+	if lower == "" {
+		return false
+	}
+	for _, prefix := range []string{
+		"tcp preflight failed",
+		"authentication failed",
+		"connect failed",
+		"handshake timeout",
+		"initial probe degraded",
+		"standby health degraded",
+		"standby stale probe failed",
+		"health degraded",
+		"probe failed",
+		"tunnel exited",
+		"openvpn exited",
+		"process exited",
+		"preserved tunnel exited",
+		"context deadline exceeded",
+		"context canceled",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Store) BlacklistPath() string { return filepath.Join(s.dir, "blacklist.json") }

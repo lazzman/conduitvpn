@@ -92,6 +92,7 @@ type tunnelSlot struct {
 
 	modeCh      chan struct{}
 	candidateCh chan struct{}
+	recoveryCh  chan struct{}
 
 	// lifecycleMu serializes start/stop/reconcile/destroy transitions for this
 	// slot so concurrent UpdateRouteGroup/DeleteRouteGroup calls cannot race
@@ -133,6 +134,7 @@ func newTunnelSlot(m *Manager, rg state.RouteGroup, policy egress.Policy, ctl *e
 		state:       StateIdle,
 		modeCh:      make(chan struct{}, 1),
 		candidateCh: make(chan struct{}, 1),
+		recoveryCh:  make(chan struct{}, 1),
 		standbyWakeCh: make(chan struct{}, 1),
 	}
 }
@@ -271,6 +273,23 @@ func (s *tunnelSlot) notifyModeChanged() {
 	select {
 	case s.modeCh <- struct{}{}:
 	default:
+	}
+}
+
+func (s *tunnelSlot) notifyRecovery() {
+	select {
+	case s.recoveryCh <- struct{}{}:
+	default:
+	}
+}
+
+func (s *tunnelSlot) drainRecoverySignals() {
+	for {
+		select {
+		case <-s.recoveryCh:
+		default:
+			return
+		}
 	}
 }
 
@@ -432,11 +451,21 @@ func (s *tunnelSlot) hasEligibleCandidate(candidates []*node.Node) bool {
 		if n == nil {
 			continue
 		}
-		if !s.mgr.isBlacklisted(n) || s.isFixedNode(n) {
+		if !s.isCandidateBlocked(n) {
 			return true
 		}
 	}
 	return false
+}
+
+func (s *tunnelSlot) isCandidateBlocked(n *node.Node) bool {
+	if n == nil {
+		return true
+	}
+	if s.isFixedNode(n) {
+		return false
+	}
+	return s.mgr.isBlacklisted(n) || s.mgr.isCoolingDown(n)
 }
 
 func routeCandidateDetail(mode, country, fixed string) string {
@@ -465,6 +494,8 @@ func (s *tunnelSlot) waitBackoff(ctx context.Context, d time.Duration) bool {
 		return false
 	case <-s.modeCh:
 		return false
+	case <-s.recoveryCh:
+		return false
 	case <-time.After(d):
 		return true
 	}
@@ -472,6 +503,7 @@ func (s *tunnelSlot) waitBackoff(ctx context.Context, d time.Duration) bool {
 
 func (s *tunnelSlot) run(ctx context.Context) {
 	s.drainCandidateSignals()
+	s.drainRecoverySignals()
 	nodes := s.mgr.candidateSnapshot()
 	var lastExhaustRefresh time.Time
 	exhaustBackoff := 30 * time.Second
@@ -509,7 +541,17 @@ func (s *tunnelSlot) run(ctx context.Context) {
 			continue
 		}
 		if !s.hasEligibleCandidate(candidates) {
-			s.setState(StateDrifting, "all candidates blacklisted")
+			cooldownRem := s.mgr.earliestCooldownRemaining(candidates)
+			if cooldownRem > 0 {
+				s.setState(StateDrifting, "all candidates in cooldown")
+			} else {
+				s.setState(StateDrifting, "all candidates blacklisted")
+				if recovered := s.mgr.tryRecoverBlacklistedCandidates(ctx, s.id, candidates); recovered > 0 {
+					exhaustBackoff = 30 * time.Second
+					nodes = s.mgr.candidateSnapshot()
+					continue
+				}
+			}
 			if lastExhaustRefresh.IsZero() || time.Since(lastExhaustRefresh) >= exhaustBackoff {
 				lastExhaustRefresh = time.Now()
 				s.mgr.requestRefresh()
@@ -518,8 +560,16 @@ func (s *tunnelSlot) run(ctx context.Context) {
 			if ri := s.mgr.refreshInterval(); ri < waitFor {
 				waitFor = ri
 			}
+			if cooldownRem > 0 && cooldownRem < waitFor {
+				waitFor = cooldownRem
+			}
 			if !s.waitBackoff(ctx, waitFor) && ctx.Err() != nil {
 				return
+			}
+			if ctx.Err() == nil && s.hasEligibleCandidate(s.selectCandidates(s.mgr.candidateSnapshot())) {
+				exhaustBackoff = 30 * time.Second
+				nodes = s.mgr.candidateSnapshot()
+				continue
 			}
 			if exhaustBackoff < maxExhaustBackoff {
 				exhaustBackoff *= 2
@@ -611,7 +661,7 @@ func (s *tunnelSlot) connectLoopParallel(ctx context.Context, nodes []*node.Node
 			if cand == nil || attempted[candidateKey(cand)] {
 				continue
 			}
-			if s.mgr.isBlacklisted(cand) && !s.isFixedNode(cand) {
+			if s.isCandidateBlocked(cand) {
 				continue
 			}
 			eligible = append(eligible, cand)
@@ -897,7 +947,7 @@ func (s *tunnelSlot) connectLoopSerial(ctx context.Context, nodes []*node.Node) 
 			return errors.New("all candidates exhausted")
 		}
 		attempted[candidateKey(n)] = true
-		if s.mgr.isBlacklisted(n) && !s.isFixedNode(n) {
+		if s.isCandidateBlocked(n) {
 			continue
 		}
 		connectFn := s.connectAndVerify
@@ -1134,9 +1184,12 @@ func (s *tunnelSlot) selectCandidates(nodes []*node.Node) []*node.Node {
 				wanted[c] = true
 			}
 		}
+		s.mgr.purityMu.Lock()
+		purityCache := s.mgr.loadPurityCache()
+		s.mgr.purityMu.Unlock()
 		var out []*node.Node
 		for _, n := range nodes {
-			if n != nil && wanted[strings.ToUpper(n.CountryShort)] {
+			if n != nil && wanted[s.mgr.effectiveCountryCode(n, purityCache)] {
 				out = append(out, n)
 			}
 		}
@@ -1188,7 +1241,7 @@ func (s *tunnelSlot) eligibleCandidates(nodes []*node.Node) []*node.Node {
 		if n == nil {
 			continue
 		}
-		if !s.mgr.isBlacklisted(n) || s.isFixedNode(n) {
+		if !s.isCandidateBlocked(n) {
 			eligible = append(eligible, n)
 		}
 	}

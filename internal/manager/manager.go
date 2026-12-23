@@ -57,9 +57,16 @@ type Manager struct {
 	beforeDestroy   func()
 	deleteWG        sync.WaitGroup
 
-	blacklist         map[string]state.BlacklistEntry
-	blacklistTest     BlacklistTestStatus
-	blacklistVerifier func(context.Context, *node.Node) error
+	blacklist               map[string]state.BlacklistEntry
+	blacklistTest           BlacklistTestStatus
+	blacklistTestSnapshot   map[string]state.BlacklistEntry
+	blacklistVerifier       func(context.Context, *node.Node) error
+	softFailures            map[string]softFailureState
+	softFailureCooldown     time.Duration
+	softFailureThreshold    int
+	autoRecoveryInterval    time.Duration
+	lastAutoRecovery        map[string]time.Time
+	lastHostRecoveryAttempt map[string]time.Time
 	taskCtx           context.Context
 	mu                sync.Mutex
 
@@ -162,6 +169,25 @@ type BlacklistTestStatus struct {
 	Results    []BlacklistTestResult `json:"results"`
 }
 
+type BlacklistTestOptions struct {
+	Hosts      []string `json:"hosts,omitempty"`
+	Country    string   `json:"country,omitempty"`
+	InPoolOnly bool     `json:"in_pool_only,omitempty"`
+}
+
+type softFailureState struct {
+	count  int
+	until  time.Time
+	reason string
+}
+
+const (
+	defaultSoftFailureCooldown  = 15 * time.Minute
+	defaultSoftFailureThreshold = 2
+	defaultAutoRecoveryInterval = 2 * time.Minute
+	autoRecoveryBatchSize       = 4
+)
+
 func New(cfg config.Config) *Manager {
 	m := &Manager{
 		cfg:          cfg,
@@ -171,6 +197,9 @@ func New(cfg config.Config) *Manager {
 		standbySem:   make(chan struct{}, maxGlobalStandbyConcurrency),
 		slots:        map[string]*tunnelSlot{},
 		blacklist:    map[string]state.BlacklistEntry{},
+		softFailures:     map[string]softFailureState{},
+		lastAutoRecovery: map[string]time.Time{},
+		lastHostRecoveryAttempt: map[string]time.Time{},
 		sourceStatus: VPNGateSourceStatus{Mirrors: []string{}, Attempts: []VPNGateSourceAttempt{}},
 		taskCtx:      context.Background(),
 		startedAt:    time.Now(),
@@ -975,6 +1004,10 @@ func candidateKey(n *node.Node) string {
 // snapshot so nodes newly blacklisted while it runs are not restored by a
 // result they did not participate in.
 func (m *Manager) StartBlacklistTest() error {
+	return m.StartBlacklistTestWithOptions(BlacklistTestOptions{})
+}
+
+func (m *Manager) StartBlacklistTestWithOptions(opts BlacklistTestOptions) error {
 	nodes, err := m.store.LoadNodes()
 	if err != nil {
 		nodes = nil
@@ -988,6 +1021,35 @@ func (m *Manager) StartBlacklistTest() error {
 		byHost[n.HostName] = &nodeCopy
 	}
 
+	var hostFilter map[string]bool
+	if len(opts.Hosts) > 0 {
+		hostFilter = make(map[string]bool, len(opts.Hosts))
+		for _, raw := range opts.Hosts {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed != "" {
+				hostFilter[trimmed] = true
+			}
+		}
+	}
+
+	var countryFilter map[string]bool
+	if strings.TrimSpace(opts.Country) != "" {
+		countryFilter = make(map[string]bool)
+		for _, code := range strings.Split(opts.Country, ",") {
+			clean := strings.ToUpper(strings.TrimSpace(code))
+			if clean != "" {
+				countryFilter[clean] = true
+			}
+		}
+	}
+
+	var purityCache map[string]purity.Record
+	if len(countryFilter) > 0 {
+		m.purityMu.Lock()
+		purityCache = m.loadPurityCache()
+		m.purityMu.Unlock()
+	}
+
 	m.mu.Lock()
 	if m.blacklistTest.Running {
 		m.mu.Unlock()
@@ -995,12 +1057,26 @@ func (m *Manager) StartBlacklistTest() error {
 	}
 	hosts := make([]string, 0, len(m.blacklist))
 	for host := range m.blacklist {
+		if len(hostFilter) > 0 && !hostFilter[host] {
+			continue
+		}
+		cand, inPool := byHost[host]
+		if opts.InPoolOnly && !inPool {
+			continue
+		}
+		if len(countryFilter) > 0 {
+			if !inPool || !countryFilter[m.effectiveCountryCode(cand, purityCache)] {
+				continue
+			}
+		}
 		hosts = append(hosts, host)
 	}
 	sort.Strings(hosts)
 	results := make([]BlacklistTestResult, 0, len(hosts))
+	snapshot := make(map[string]state.BlacklistEntry, len(hosts))
 	for _, host := range hosts {
 		results = append(results, BlacklistTestResult{Host: host, Status: BlacklistTestPending})
+		snapshot[host] = m.blacklist[host]
 	}
 	m.blacklistTest = BlacklistTestStatus{
 		Running:   true,
@@ -1008,6 +1084,7 @@ func (m *Manager) StartBlacklistTest() error {
 		Total:     len(hosts),
 		Results:   results,
 	}
+	m.blacklistTestSnapshot = snapshot
 	taskCtx := m.taskCtx
 	m.mu.Unlock()
 
@@ -1083,14 +1160,21 @@ func (m *Manager) RestoreAvailableBlacklist() (int, error) {
 		updated[host] = entry
 	}
 	restored := 0
+	restoredHosts := make([]string, 0, len(m.blacklistTest.Results))
 	for _, result := range m.blacklistTest.Results {
 		if result.Status != BlacklistTestPassed {
 			continue
 		}
-		if _, ok := updated[result.Host]; ok {
-			delete(updated, result.Host)
-			restored++
+		cur, ok := updated[result.Host]
+		if !ok {
+			continue
 		}
+		if snap, hasSnap := m.blacklistTestSnapshot[result.Host]; hasSnap && cur != snap {
+			continue
+		}
+		delete(updated, result.Host)
+		restoredHosts = append(restoredHosts, result.Host)
+		restored++
 	}
 	if restored == 0 {
 		return 0, nil
@@ -1099,7 +1183,14 @@ func (m *Manager) RestoreAvailableBlacklist() (int, error) {
 		return 0, err
 	}
 	m.blacklist = updated
+	for _, host := range restoredHosts {
+		delete(m.softFailures, host)
+		delete(m.lastHostRecoveryAttempt, host)
+	}
 	logx.Info("blacklist nodes restored", "count", restored)
+	m.mu.Unlock()
+	m.wakeSlotsAfterBlacklistRestore()
+	m.mu.Lock()
 	return restored, nil
 }
 
@@ -1120,12 +1211,15 @@ func (m *Manager) BlacklistHost(host, reason string) (int, error) {
 	updated[host] = state.BlacklistEntry{
 		Reason:   reason,
 		MarkedAt: m.now().UTC().Format(time.RFC3339),
+		Source:   state.BlacklistSourceManual,
 	}
 	if err := m.store.SaveBlacklist(updated); err != nil {
 		m.mu.Unlock()
 		return 0, err
 	}
 	m.blacklist = updated
+	delete(m.softFailures, host)
+	delete(m.lastHostRecoveryAttempt, host)
 	count := len(m.blacklist)
 	m.mu.Unlock()
 
@@ -1177,10 +1271,17 @@ func (m *Manager) RestoreBlacklistHost(host string) (bool, int, error) {
 		return false, 0, err
 	}
 	m.blacklist = updated
+	delete(m.softFailures, host)
+	delete(m.lastHostRecoveryAttempt, host)
 	count := len(m.blacklist)
 	m.mu.Unlock()
 
 	logx.Info("blacklist node restored", "host", host)
+	m.wakeSlotsAfterBlacklistRestore()
+	return true, count, nil
+}
+
+func (m *Manager) wakeSlotsAfterBlacklistRestore() {
 	if m.demo {
 		nodes := m.candidateSnapshot()
 		for _, s := range m.allSlots() {
@@ -1188,14 +1289,14 @@ func (m *Manager) RestoreBlacklistHost(host string) (bool, int, error) {
 				s.updateDemoCurrent(nodes)
 			}
 		}
-	} else {
-		for _, s := range m.allSlots() {
-			if s.isEnabled() {
-				s.notifyCandidates()
-			}
+		return
+	}
+	for _, s := range m.allSlots() {
+		if s.isEnabled() {
+			s.notifyRecovery()
+			s.notifyCandidates()
 		}
 	}
-	return true, count, nil
 }
 
 func (m *Manager) SwitchRouteGroupNode(id string) (RouteGroupSnapshot, error) {
@@ -1362,23 +1463,248 @@ func (m *Manager) loadBlacklist() {
 }
 
 func (m *Manager) isBlacklisted(n *node.Node) bool {
+	if n == nil || n.HostName == "" {
+		return false
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	_, ok := m.blacklist[n.HostName]
 	return ok
 }
 
-func (m *Manager) markBlacklisted(n *node.Node, reason string) {
+func (m *Manager) softCooldownDuration() time.Duration {
+	if m.softFailureCooldown > 0 {
+		return m.softFailureCooldown
+	}
+	return defaultSoftFailureCooldown
+}
+
+func (m *Manager) softFailureLimit() int {
+	if m.softFailureThreshold > 0 {
+		return m.softFailureThreshold
+	}
+	return defaultSoftFailureThreshold
+}
+
+func (m *Manager) recoveryInterval() time.Duration {
+	if m.autoRecoveryInterval > 0 {
+		return m.autoRecoveryInterval
+	}
+	return defaultAutoRecoveryInterval
+}
+
+func isSoftFailureReason(reason string) bool {
+	lower := strings.ToLower(strings.TrimSpace(reason))
+	return strings.HasPrefix(lower, "initial probe degraded") ||
+		strings.HasPrefix(lower, "standby health degraded") ||
+		strings.HasPrefix(lower, "standby stale probe failed")
+}
+
+func (m *Manager) isCoolingDown(n *node.Node) bool {
+	if n == nil || n.HostName == "" {
+		return false
+	}
+	now := m.now()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.blacklist[n.HostName] = state.BlacklistEntry{
+	sf, ok := m.softFailures[n.HostName]
+	return ok && now.Before(sf.until)
+}
+
+func (m *Manager) earliestCooldownRemaining(candidates []*node.Node) time.Duration {
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var earliest time.Duration
+	for _, cand := range candidates {
+		if cand == nil || cand.HostName == "" {
+			continue
+		}
+		if _, bl := m.blacklist[cand.HostName]; bl {
+			continue
+		}
+		sf, ok := m.softFailures[cand.HostName]
+		if !ok || !now.Before(sf.until) {
+			continue
+		}
+		rem := sf.until.Sub(now)
+		if earliest == 0 || rem < earliest {
+			earliest = rem
+		}
+	}
+	return earliest
+}
+
+func (m *Manager) markBlacklisted(n *node.Node, reason string) {
+	if n == nil || strings.TrimSpace(n.HostName) == "" {
+		return
+	}
+	host := n.HostName
+	now := m.now()
+	m.mu.Lock()
+	existing, alreadyBlacklisted := m.blacklist[host]
+	if !alreadyBlacklisted && isSoftFailureReason(reason) {
+		sf := m.softFailures[host]
+		sf.count++
+		sf.reason = reason
+		if sf.count < m.softFailureLimit() {
+			sf.until = now.Add(m.softCooldownDuration())
+			m.softFailures[host] = sf
+			m.mu.Unlock()
+			logx.Warn("node placed in soft cooldown", "host", host, "reason", reason, "failures", sf.count, "until", sf.until.UTC().Format(time.RFC3339))
+			return
+		}
+		delete(m.softFailures, host)
+	} else {
+		delete(m.softFailures, host)
+	}
+	source := state.BlacklistSourceAuto
+	if alreadyBlacklisted && existing.IsManual() {
+		source = state.BlacklistSourceManual
+	}
+	m.blacklist[host] = state.BlacklistEntry{
 		Reason:   reason,
-		MarkedAt: time.Now().Format(time.RFC3339),
+		MarkedAt: now.UTC().Format(time.RFC3339),
+		Source:   source,
 	}
 	if err := m.store.SaveBlacklist(m.blacklist); err != nil {
 		logx.Warn("save blacklist failed", "err", err)
 	}
-	logx.Warn("node blacklisted", "host", n.HostName, "reason", reason)
+	m.mu.Unlock()
+	logx.Warn("node blacklisted", "host", host, "reason", reason, "source", source)
+}
+
+func (m *Manager) recordNodeVerifiedSuccess(n *node.Node) {
+	if n == nil || strings.TrimSpace(n.HostName) == "" {
+		return
+	}
+	host := n.HostName
+	m.mu.Lock()
+	delete(m.softFailures, host)
+	entry, exists := m.blacklist[host]
+	if !exists || entry.IsManual() {
+		m.mu.Unlock()
+		return
+	}
+	updated := make(map[string]state.BlacklistEntry, len(m.blacklist)-1)
+	for k, v := range m.blacklist {
+		if k != host {
+			updated[k] = v
+		}
+	}
+	if err := m.store.SaveBlacklist(updated); err != nil {
+		m.mu.Unlock()
+		logx.Warn("auto-unblacklist save failed", "host", host, "err", err)
+		return
+	}
+	m.blacklist = updated
+	delete(m.lastHostRecoveryAttempt, host)
+	m.mu.Unlock()
+	logx.Info("auto-blacklisted node recovered on verified connection", "host", host)
+	m.wakeSlotsAfterBlacklistRestore()
+}
+
+func (m *Manager) tryRecoverBlacklistedCandidates(ctx context.Context, groupID string, candidates []*node.Node) int {
+	if m.demo || m.blacklistVerifier == nil || len(candidates) == 0 || ctx.Err() != nil {
+		return 0
+	}
+	now := m.now()
+	type recoveryItem struct {
+		node        *node.Node
+		markedAt    time.Time
+		lastAttempt time.Time
+		deadTCP     bool
+	}
+	m.mu.Lock()
+	if m.blacklistTest.Running {
+		m.mu.Unlock()
+		return 0
+	}
+	if lastAt, ok := m.lastAutoRecovery[groupID]; ok && now.Sub(lastAt) < m.recoveryInterval() {
+		m.mu.Unlock()
+		return 0
+	}
+	items := make([]recoveryItem, 0, len(candidates))
+	seen := make(map[string]bool, len(candidates))
+	for _, cand := range candidates {
+		if cand == nil || cand.HostName == "" || seen[cand.HostName] {
+			continue
+		}
+		seen[cand.HostName] = true
+		entry, exists := m.blacklist[cand.HostName]
+		if !exists || entry.IsManual() {
+			continue
+		}
+		markedAt, _ := time.Parse(time.RFC3339, entry.MarkedAt)
+		items = append(items, recoveryItem{
+			node:        cloneNode(cand),
+			markedAt:    markedAt,
+			lastAttempt: m.lastHostRecoveryAttempt[cand.HostName],
+			deadTCP:     isKnownDeadTCP(cand),
+		})
+	}
+	if len(items) == 0 {
+		m.mu.Unlock()
+		return 0
+	}
+	m.lastAutoRecovery[groupID] = now
+	sort.SliceStable(items, func(i, j int) bool {
+		if !items[i].lastAttempt.Equal(items[j].lastAttempt) {
+			return items[i].lastAttempt.Before(items[j].lastAttempt)
+		}
+		if items[i].deadTCP != items[j].deadTCP {
+			return !items[i].deadTCP
+		}
+		if !items[i].markedAt.Equal(items[j].markedAt) {
+			return items[i].markedAt.Before(items[j].markedAt)
+		}
+		return items[i].node.HostName < items[j].node.HostName
+	})
+	if len(items) > autoRecoveryBatchSize {
+		items = items[:autoRecoveryBatchSize]
+	}
+	for _, item := range items {
+		m.lastHostRecoveryAttempt[item.node.HostName] = now
+	}
+	m.mu.Unlock()
+
+	recovered := 0
+	for _, item := range items {
+		if ctx.Err() != nil {
+			break
+		}
+		if err := m.blacklistVerifier(ctx, item.node); err != nil {
+			logx.Debug("auto-recovery probe failed", "group", groupID, "host", item.node.HostName, "err", err)
+			continue
+		}
+		m.mu.Lock()
+		entry, exists := m.blacklist[item.node.HostName]
+		if !exists || entry.IsManual() {
+			m.mu.Unlock()
+			continue
+		}
+		updated := make(map[string]state.BlacklistEntry, len(m.blacklist)-1)
+		for k, v := range m.blacklist {
+			if k != item.node.HostName {
+				updated[k] = v
+			}
+		}
+		if err := m.store.SaveBlacklist(updated); err != nil {
+			m.mu.Unlock()
+			logx.Warn("auto-recovery save blacklist failed", "group", groupID, "host", item.node.HostName, "err", err)
+			continue
+		}
+		m.blacklist = updated
+		delete(m.softFailures, item.node.HostName)
+		delete(m.lastHostRecoveryAttempt, item.node.HostName)
+		m.mu.Unlock()
+		recovered++
+		logx.Info("auto-recovered blacklisted candidate", "group", groupID, "host", item.node.HostName)
+	}
+	if recovered > 0 {
+		m.wakeSlotsAfterBlacklistRestore()
+	}
+	return recovered
 }
 
 func (m *Manager) setState(s State, detail string) {

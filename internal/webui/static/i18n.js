@@ -569,6 +569,74 @@
   Object.assign(messages.en, multiPortMessages.en);
   Object.assign(messages["zh-CN"], multiPortMessages["zh-CN"]);
   Object.assign(messages["zh-TW"], multiPortMessages["zh-TW"]);
+  const blacklistUxMessages = {
+    en: {
+      "action.recoverGroupBlacklist": "Test blacklisted",
+      "action.recoverGroupBlacklistTitle": "Test and recover blacklisted nodes for this route group",
+      "nodes.filterBlacklist": "Blacklist status",
+      "nodes.filterBlacklistAll": "All status",
+      "nodes.filterBlacklistActive": "Available only",
+      "nodes.filterBlacklistOnly": "Blacklisted only",
+      "nodes.blacklistedBadge": "Blacklisted",
+      "nodes.blacklistedTip": "Blacklisted ({source}): {reason}",
+      "nodes.restoreSelected": "Restore selected ({count})",
+      "blacklist.filterPlaceholder": "Filter host, IP, or reason...",
+      "blacklist.filterScope": "Pool scope",
+      "blacklist.scopeAll": "All entries",
+      "blacklist.scopeInPool": "In node pool",
+      "blacklist.scopeMissing": "Offline / missing",
+      "blacklist.testFiltered": "Test filtered ({count})",
+      "blacklist.filterEmpty": "No blacklisted nodes match the current filters.",
+      "blacklist.sourceManual": "Manual",
+      "blacklist.sourceAuto": "Auto",
+      "blacklist.restoredPartialToast": "Restored {done} node(s); {failed} failed.",
+    },
+    "zh-CN": {
+      "action.recoverGroupBlacklist": "复检该组黑名单",
+      "action.recoverGroupBlacklistTitle": "测试并恢复当前路由组对应的黑名单节点",
+      "nodes.filterBlacklist": "黑名单状态",
+      "nodes.filterBlacklistAll": "全部状态",
+      "nodes.filterBlacklistActive": "仅可用节点",
+      "nodes.filterBlacklistOnly": "仅已拉黑",
+      "nodes.blacklistedBadge": "已拉黑",
+      "nodes.blacklistedTip": "已拉黑（{source}）：{reason}",
+      "nodes.restoreSelected": "恢复已选 ({count})",
+      "blacklist.filterPlaceholder": "过滤主机、IP 或原因…",
+      "blacklist.filterScope": "节点池状态",
+      "blacklist.scopeAll": "全部记录",
+      "blacklist.scopeInPool": "仅节点池内",
+      "blacklist.scopeMissing": "已离线/不在池内",
+      "blacklist.testFiltered": "测试筛选 ({count})",
+      "blacklist.filterEmpty": "当前筛选条件下没有匹配的黑名单节点。",
+      "blacklist.sourceManual": "手动",
+      "blacklist.sourceAuto": "自动",
+      "blacklist.restoredPartialToast": "已恢复 {done} 个节点，{failed} 个失败。",
+    },
+    "zh-TW": {
+      "action.recoverGroupBlacklist": "複檢該組黑名單",
+      "action.recoverGroupBlacklistTitle": "測試並恢復目前路由組對應的黑名單節點",
+      "nodes.filterBlacklist": "黑名單狀態",
+      "nodes.filterBlacklistAll": "全部狀態",
+      "nodes.filterBlacklistActive": "僅可用節點",
+      "nodes.filterBlacklistOnly": "僅已封鎖",
+      "nodes.blacklistedBadge": "已封鎖",
+      "nodes.blacklistedTip": "已封鎖（{source}）：{reason}",
+      "nodes.restoreSelected": "恢復已選 ({count})",
+      "blacklist.filterPlaceholder": "過濾主機、IP 或原因…",
+      "blacklist.filterScope": "節點池狀態",
+      "blacklist.scopeAll": "全部記錄",
+      "blacklist.scopeInPool": "僅節點池內",
+      "blacklist.scopeMissing": "已離線/不在池內",
+      "blacklist.testFiltered": "測試篩選 ({count})",
+      "blacklist.filterEmpty": "目前篩選條件下沒有符合的黑名單節點。",
+      "blacklist.sourceManual": "手動",
+      "blacklist.sourceAuto": "自動",
+      "blacklist.restoredPartialToast": "已恢復 {done} 個節點，{failed} 個失敗。",
+    },
+  };
+  Object.assign(messages.en, blacklistUxMessages.en);
+  Object.assign(messages["zh-CN"], blacklistUxMessages["zh-CN"]);
+  Object.assign(messages["zh-TW"], blacklistUxMessages["zh-TW"]);
   const languageNames = { "zh-CN": "简体中文", "zh-TW": "繁體中文", en: "English" };
   let language = resolveLanguage();
 

@@ -90,6 +90,7 @@
         </div>
         <div class="workspace-bar-actions">
           <button id="btn-switch-node" class="btn btn-ghost btn-xs" type="button" data-i18n="action.switchNode" data-i18n-title="action.switchNodeTitle" title="Rotate this route group to the next healthy node">Switch node</button>
+          <button id="btn-recover-group-blacklist" class="btn btn-ghost btn-xs" type="button" hidden data-i18n="action.recoverGroupBlacklist" data-i18n-title="action.recoverGroupBlacklistTitle" title="Test and recover blacklisted nodes for this route group">Test blacklisted</button>
           <button id="btn-blacklist-current" class="btn btn-ghost btn-xs btn-danger-ghost" type="button" data-i18n="action.blacklistNode" data-i18n-title="action.blacklistNodeTitle" title="Quarantine this node and fail over">Blacklist</button>
         </div>
       </div>
@@ -248,6 +249,11 @@
           <select id="filter-country" class="input" data-i18n-aria-label="nodes.filterCountry" aria-label="Country"></select>
           <select id="filter-source" class="input" data-i18n-aria-label="nodes.filterSource" aria-label="Source"></select>
           <select id="filter-attr" class="input" data-i18n-aria-label="nodes.filterAttr" aria-label="Attribute"></select>
+          <select id="filter-blacklist" class="input" data-i18n-aria-label="nodes.filterBlacklist" aria-label="Blacklist status">
+            <option value="" data-i18n="nodes.filterBlacklistAll">All status</option>
+            <option value="active" data-i18n="nodes.filterBlacklistActive">Available only</option>
+            <option value="blacklisted" data-i18n="nodes.filterBlacklistOnly">Blacklisted only</option>
+          </select>
           <select id="node-sort-mobile" class="input mobile-sort-select" data-i18n-aria-label="nodes.sortLabel" aria-label="Sort nodes">
             <option value="latency:1" data-i18n="nodes.latency">Latency</option>
             <option value="score:-1" data-i18n="nodes.score">Score</option>
@@ -265,6 +271,7 @@
         <span id="node-batch-count" class="batch-count">0 selected</span>
         <div class="batch-actions">
           <button id="btn-nodes-batch-blacklist" class="btn btn-ghost btn-xs btn-danger-ghost" type="button">Blacklist selected</button>
+          <button id="btn-nodes-batch-restore" class="btn btn-ghost btn-xs" type="button" hidden>Restore selected</button>
           <button id="btn-nodes-batch-clear" class="btn btn-quiet btn-xs" type="button" data-i18n="action.clearSelection">Clear</button>
         </div>
       </div>
@@ -325,6 +332,16 @@
     <button id="btn-blacklist-restore-selected" class="btn btn-ghost" type="button" hidden>Restore selected</button>
     <button id="btn-blacklist-retry" class="btn btn-ghost" type="button" hidden data-i18n="action.retry">Retry</button>
     <span id="blacklist-err" class="source-msg" aria-live="polite"></span>
+  </div>
+  <div class="dialog-toolbar blacklist-filters">
+    <input id="blacklist-filter-text" class="input" type="search" data-i18n-placeholder="blacklist.filterPlaceholder" data-i18n-aria-label="blacklist.filterPlaceholder" placeholder="Filter host, IP, or reason..." aria-label="Filter host, IP, or reason" autocomplete="off">
+    <select id="blacklist-filter-country" class="input" data-i18n-aria-label="nodes.filterCountry" aria-label="Country"></select>
+    <select id="blacklist-filter-scope" class="input" data-i18n-aria-label="blacklist.filterScope" aria-label="Pool scope">
+      <option value="all" data-i18n="blacklist.scopeAll">All entries</option>
+      <option value="in_pool" data-i18n="blacklist.scopeInPool">In node pool</option>
+      <option value="missing" data-i18n="blacklist.scopeMissing">Offline / missing</option>
+    </select>
+    <button id="btn-blacklist-clear-filters" class="btn btn-ghost btn-xs" type="button" hidden data-i18n="nodes.clearFilters">Clear filters</button>
   </div>
   <div class="table-wrap blacklist-table-wrap" tabindex="0" role="region" data-i18n-aria-label="blacklist.title" aria-label="Blacklist management">
     <table id="blacklist-table">

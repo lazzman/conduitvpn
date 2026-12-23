@@ -385,3 +385,43 @@ func TestInboundsEmptyListIsStableJSONArray(t *testing.T) {
 		t.Fatalf("empty inbounds = %q, want []", string(data))
 	}
 }
+
+func TestBlacklistEntrySourceAndIsManual(t *testing.T) {
+	cases := []struct {
+		name  string
+		entry BlacklistEntry
+		want  bool
+	}{
+		{name: "explicit manual with custom reason", entry: BlacklistEntry{Reason: "captcha", Source: BlacklistSourceManual}, want: true},
+		{name: "explicit auto", entry: BlacklistEntry{Reason: "manual", Source: BlacklistSourceAuto}, want: false},
+		{name: "legacy manual reason without source", entry: BlacklistEntry{Reason: "manual"}, want: true},
+		{name: "legacy custom manual reason without source", entry: BlacklistEntry{Reason: "captcha"}, want: true},
+		{name: "legacy empty reason without source", entry: BlacklistEntry{Reason: ""}, want: true},
+		{name: "legacy auto reason without source", entry: BlacklistEntry{Reason: "handshake timeout after 40s"}, want: false},
+		{name: "legacy auto probe reason without source", entry: BlacklistEntry{Reason: "initial probe degraded: timeout"}, want: false},
+	}
+	for _, tc := range cases {
+		if got := tc.entry.IsManual(); got != tc.want {
+			t.Fatalf("%s: IsManual() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	store := NewStore(t.TempDir())
+	want := map[string]BlacklistEntry{
+		"vpn-manual": {Reason: "captcha", MarkedAt: "2026-12-23T00:00:00Z", Source: BlacklistSourceManual},
+		"vpn-auto":   {Reason: "handshake timeout", MarkedAt: "2026-12-23T00:01:00Z", Source: BlacklistSourceAuto},
+	}
+	if err := store.SaveBlacklist(want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := store.LoadBlacklist()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !got["vpn-manual"].IsManual() || got["vpn-manual"].Source != BlacklistSourceManual {
+		t.Fatalf("manual entry mismatch: %+v", got["vpn-manual"])
+	}
+	if got["vpn-auto"].IsManual() || got["vpn-auto"].Source != BlacklistSourceAuto {
+		t.Fatalf("auto entry mismatch: %+v", got["vpn-auto"])
+	}
+}
