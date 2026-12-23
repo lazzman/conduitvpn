@@ -43,6 +43,14 @@ func (s *Server) handleHTTP(client net.Conn, br *bufio.Reader) {
 			_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"))
 			return
 		}
+			if !s.trackConn(upstream) {
+				_ = upstream.Close()
+				return
+			}
+			defer func() {
+				s.untrackConn(upstream)
+				_ = upstream.Close()
+			}()
 		_, _ = client.Write([]byte("HTTP/1.1 200 Connection Established\r\n\r\n"))
 		relay(client, upstream)
 		return
@@ -54,7 +62,14 @@ func (s *Server) handleHTTP(client net.Conn, br *bufio.Reader) {
 		_, _ = client.Write([]byte("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"))
 		return
 	}
-	defer upstream.Close()
+		if !s.trackConn(upstream) {
+			_ = upstream.Close()
+			return
+		}
+		defer func() {
+			s.untrackConn(upstream)
+			_ = upstream.Close()
+		}()
 
 	// Rewrite to origin-form and disable keep-alive (one request per
 	// upstream connection keeps the relay logic simple).
@@ -93,7 +108,11 @@ func constantTimeEq(a, b string) bool {
 // dial opens an outbound connection through the configured egress policy.
 // DNS uses a fixed public resolver through that same policy.
 func (s *Server) dial(target string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	parent := s.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+	ctx, cancel := context.WithTimeout(parent, 25*time.Second)
 	defer cancel()
 	if s.egress == nil {
 		return nil, fmt.Errorf("proxy egress is not configured")

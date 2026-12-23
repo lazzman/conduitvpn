@@ -33,19 +33,27 @@ func NewProber(addr string, timeout time.Duration, egressCtl *egress.Controller)
 // short-lived validation tunnels and intentionally does not alter controller
 // state used by the serving tunnel.
 func NewDeviceProber(addr string, timeout time.Duration, device string) (*Prober, func(), error) {
-	dial, cleanup, err := egress.NewDeviceDialer(device)
+	dial, egressCleanup, err := egress.NewDeviceDialer(device)
 	if err != nil {
 		return nil, nil, err
 	}
-	return newProber(addr, timeout, func(ctx context.Context, network, address string) (net.Conn, error) {
+	p := newProber(addr, timeout, func(ctx context.Context, network, address string) (net.Conn, error) {
 		return dial(ctx, network, address, timeout, 30*time.Second)
-	}), cleanup, nil
+	})
+	cleanup := func() {
+		if tr, ok := p.client.Transport.(*http.Transport); ok && tr != nil {
+			tr.CloseIdleConnections()
+		}
+		egressCleanup()
+	}
+	return p, cleanup, nil
 }
 
 func newProber(addr string, timeout time.Duration, dial func(context.Context, string, string) (net.Conn, error)) *Prober {
 	transport := &http.Transport{
 		DialContext:     dial,
 		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+		IdleConnTimeout: 30 * time.Second,
 	}
 	return &Prober{
 		Addr:    addr,

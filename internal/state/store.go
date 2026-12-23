@@ -176,6 +176,94 @@ func (s *Store) LoadRoute() (Route, error) {
 	return r, nil
 }
 
+const DefaultRouteGroupID = "default"
+
+// RouteGroup defines a reusable routing policy backed by an independent VPN
+// tunnel slot. Multiple proxy listeners may share one RouteGroup or each bind
+// to a different RouteGroup.
+type RouteGroup struct {
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Mode    string `json:"mode"`
+	Country string `json:"country,omitempty"`
+	Node    string `json:"node,omitempty"`
+	Enabled bool   `json:"enabled"`
+}
+
+func (s *Store) RouteGroupsPath() string { return filepath.Join(s.dir, "route_groups.json") }
+
+func (s *Store) SaveRouteGroups(groups []RouteGroup) error {
+	if groups == nil {
+		groups = []RouteGroup{}
+	}
+	return writeJSON(s.RouteGroupsPath(), groups)
+}
+
+func (s *Store) LoadRouteGroups() ([]RouteGroup, error) {
+	var groups []RouteGroup
+	if err := readJSON(s.RouteGroupsPath(), &groups); err != nil {
+		return nil, err
+	}
+	if groups == nil {
+		groups = []RouteGroup{}
+	}
+	return groups, nil
+}
+
+// Inbound defines one dynamically managed proxy listener bound to a reusable
+// RouteGroup. Supported protocols: "mixed" (HTTP+SOCKS5), "vless", "vmess",
+// and "hysteria2".
+type Inbound struct {
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	Protocol     string `json:"protocol"`
+	Enabled      bool   `json:"enabled"`
+	Listen       string `json:"listen"`
+	Port         int    `json:"port"`
+	RouteGroupID string `json:"route_group_id"`
+
+	// Auth credentials (mixed uses username+password; hysteria2 uses password).
+	Username string `json:"username,omitempty"`
+	Password string `json:"password,omitempty"`
+
+	// User ID for vless / vmess.
+	UUID string `json:"uuid,omitempty"`
+
+	// Transport for vless / vmess: "tcp" | "ws".
+	Transport string `json:"transport,omitempty"`
+	WSPath    string `json:"ws_path,omitempty"`
+	WSHost    string `json:"ws_host,omitempty"`
+
+	// TLS settings (enabled for vless & hysteria2, optional for vmess).
+	TLS         bool   `json:"tls,omitempty"`
+	ServerName  string `json:"server_name,omitempty"`
+	TLSCertPath string `json:"tls_cert_path,omitempty"`
+	TLSKeyPath  string `json:"tls_key_path,omitempty"`
+
+	// Optional salamander obfuscation password for hysteria2.
+	ObfsPassword string `json:"obfs_password,omitempty"`
+}
+
+func (s *Store) InboundsPath() string { return filepath.Join(s.dir, "inbounds.json") }
+
+func (s *Store) SaveInbounds(inbounds []Inbound) error {
+	if inbounds == nil {
+		inbounds = []Inbound{}
+	}
+	return writeJSON(s.InboundsPath(), inbounds)
+}
+
+func (s *Store) LoadInbounds() ([]Inbound, error) {
+	var inbounds []Inbound
+	if err := readJSON(s.InboundsPath(), &inbounds); err != nil {
+		return nil, err
+	}
+	if inbounds == nil {
+		inbounds = []Inbound{}
+	}
+	return inbounds, nil
+}
+
 const passwordIterations = 600000
 
 // UIAuth holds the web UI credentials and secret path. Password is retained

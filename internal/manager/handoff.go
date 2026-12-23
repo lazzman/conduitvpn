@@ -4,13 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 
-	"conduitvpn/internal/egress"
 	"conduitvpn/internal/health"
 	"conduitvpn/internal/logx"
 	"conduitvpn/internal/node"
 	"conduitvpn/internal/tunnel"
 )
+
+// errLocalFailure marks local host/runtime failures (TUN unavailable, local
+// config/process I/O, or kernel egress routing setup) so healthy remote nodes
+// are never written into the shared persistent blacklist.
+var errLocalFailure = errors.New("local runtime failure")
 
 func connectPlan(live bool, currentHost, nextHost string) string {
 	if live && currentHost != "" && currentHost == nextHost {
@@ -22,189 +27,89 @@ func connectPlan(live bool, currentHost, nextHost string) string {
 	return "cold"
 }
 
-func (m *Manager) liveTunnel() bool {
-	return m.tun != nil && m.tun.Running()
-}
-
-func (m *Manager) currentNode() *node.Node {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	return m.current
-}
-
-func (m *Manager) setCurrent(n *node.Node) {
-	m.mu.Lock()
-	m.current = cloneNode(n)
-	m.mu.Unlock()
-}
-
-func (m *Manager) setTarget(n *node.Node) {
-	m.mu.Lock()
-	m.target = cloneNode(n)
-	m.mu.Unlock()
-}
-
-func (m *Manager) clearTarget() {
-	m.mu.Lock()
-	m.target = nil
-	m.mu.Unlock()
-}
-
-func (m *Manager) cachedCandidates() ([]*node.Node, bool) {
-	if latest := m.candidateSnapshot(); len(latest) > 0 {
-		out := m.selectCandidates(latest)
-		if len(out) > 0 {
-			return out, true
-		}
-	}
-	cached, err := m.store.LoadNodes()
-	if err != nil || len(cached) == 0 {
-		return nil, false
-	}
-	return m.selectCandidates(cached), true
-}
-
-func (m *Manager) connectAndVerify(ctx context.Context, n *node.Node) error {
+func (s *tunnelSlot) connectAndVerify(ctx context.Context, n *node.Node) error {
 	if n == nil {
 		return errors.New("nil node")
 	}
-	cur := m.currentNode()
+	cur := s.currentNode()
 	currentHost := ""
 	if cur != nil {
 		currentHost = cur.HostName
 	}
-	switch connectPlan(m.liveTunnel(), currentHost, n.HostName) {
+	switch connectPlan(s.liveTunnel(), currentHost, n.HostName) {
 	case "reuse":
-		m.setState(StateConnected, n.HostName)
-		logx.Info("already on target node", "host", n.HostName)
+		s.setState(StateConnected, n.HostName)
+		logx.Info("already on target node", "group", s.id, "host", n.HostName)
 		return nil
 	case "handoff":
-		return m.switchTo(ctx, n)
+		return s.switchTo(ctx, n)
 	default:
-		if m.tun != nil {
-			m.stopTunnel()
+		if s.tun != nil {
+			s.stopTunnel()
 		}
-		return m.coldStart(ctx, n)
+		return s.coldStart(ctx, n)
 	}
 }
 
-func (m *Manager) coldStart(ctx context.Context, n *node.Node) error {
-	m.setState(StateConnecting, n.HostName)
-	m.setCurrent(n)
+func (s *tunnelSlot) coldStart(ctx context.Context, n *node.Node) error {
+	s.setTarget(n)
+	s.setState(StateConnecting, n.HostName)
 
-	cfgPath, authPath, err := m.prepareFiles(n)
-	if err != nil {
-		return fmt.Errorf("prepare files: %w", err)
+	fail := func(err error) error {
+		s.clearTarget()
+		s.stopTunnel()
+		return err
 	}
 
+	cfgPath, authPath, err := s.prepareFiles(n)
+	if err != nil {
+		return fail(fmt.Errorf("%w: prepare files: %v", errLocalFailure, err))
+	}
+
+	// All isolated tunnel slots run with --route-nopull so multiple tunnels
+	// coexist safely without hijacking the global default route.
 	tun := tunnel.New()
 	if err := tun.Start(tunnel.Options{
 		ConfigFile:  cfgPath,
 		AuthFile:    authPath,
-		RouteNoPull: m.cfg.NetworkMode == "host",
-	}); err != nil {
-		return fmt.Errorf("spawn openvpn: %w", err)
-	}
-	m.tun = tun
-	if err := tun.WaitHandshakeContext(ctx, m.cfg.ConnectTimeout); err != nil {
-		m.stopTunnel()
-		return err
-	}
-	if m.cfg.NetworkMode == "host" {
-		if err := m.egress.Configure(tun.Device()); err != nil {
-			m.stopTunnel()
-			return fmt.Errorf("configure host tunnel egress: %w", err)
-		}
-	}
-
-	if !sleepCtx(ctx, m.cfg.ProbeSettle) {
-		m.stopTunnel()
-		return ctx.Err()
-	}
-
-	tries := m.cfg.InitialProbeTries
-	if tries < 1 {
-		tries = 1
-	}
-	var lastErr error
-	for i := 0; i < tries; i++ {
-		probeErr := m.prober.Check(ctx)
-		if probeErr == nil {
-			m.markNodeAlive(n)
-			m.setState(StateConnected, n.HostName)
-			logx.Info("tunnel healthy", "host", n.HostName, "remote", n.RemoteAddr())
-			return nil
-		}
-		lastErr = probeErr
-		logx.Warn("initial probe failed", "host", n.HostName, "try", i+1, "err", probeErr)
-		if !sleepCtx(ctx, m.cfg.ProbeInterval) {
-			m.stopTunnel()
-			return ctx.Err()
-		}
-	}
-	m.stopTunnel()
-	return fmt.Errorf("initial probe degraded: %v", lastErr)
-}
-
-// switchTo brings up a route-nopull standby tunnel and cuts over only after
-// handshake and health checks succeed. On failure the serving tunnel is kept.
-func (m *Manager) switchTo(ctx context.Context, n *node.Node) error {
-	from := ""
-	if cur := m.currentNode(); cur != nil {
-		from = cur.HostName
-	}
-	m.setTarget(n)
-	m.setState(StateConnecting, n.HostName)
-	logx.Info("preparing tunnel handoff", "from", from, "to", n.HostName)
-
-	fail := func(err error) error {
-		m.clearTarget()
-		if cur := m.currentNode(); cur != nil && m.liveTunnel() {
-			m.setState(StateConnected, cur.HostName)
-		}
-		logx.Warn("standby failed, keeping current tunnel", "host", n.HostName, "err", err)
-		return err
-	}
-
-	cfgPath, authPath, err := m.prepareFiles(n)
-	if err != nil {
-		return fail(fmt.Errorf("prepare files: %w", err))
-	}
-
-	next := tunnel.New()
-	if err := next.Start(tunnel.Options{
-		ConfigFile:  cfgPath,
-		AuthFile:    authPath,
 		RouteNoPull: true,
 	}); err != nil {
-		return fail(fmt.Errorf("spawn standby openvpn: %w", err))
+		return fail(fmt.Errorf("%w: spawn openvpn: %v", errLocalFailure, err))
 	}
-
-	failStandby := func(err error) error {
-		_ = next.Stop()
+	s.tun = tun
+	if err := tun.WaitHandshakeContext(ctx, s.mgr.cfg.ConnectTimeout); err != nil {
+		if errors.Is(err, tunnel.ErrTunUnavailable) {
+			return fail(fmt.Errorf("%w: %v", errLocalFailure, err))
+		}
 		return fail(err)
 	}
 
-	if err := next.WaitHandshakeContext(ctx, m.cfg.ConnectTimeout); err != nil {
-		return failStandby(err)
+	if !sleepCtx(ctx, s.mgr.cfg.ProbeSettle) {
+		return fail(ctx.Err())
 	}
-	logx.Info("standby handshake ok", "host", n.HostName, "device", next.Device())
-
-	if !sleepCtx(ctx, m.cfg.ProbeSettle) {
-		return failStandby(ctx.Err())
-	}
-	device := next.Device()
+	device := tun.Device()
 	if device == "" {
-		return failStandby(errors.New("OpenVPN did not report a tunnel device"))
+		return fail(errors.New("OpenVPN did not report a tunnel device"))
 	}
 
-	prober, cleanupRoute, err := health.NewDeviceProber(m.cfg.HealthAddr, m.cfg.ProbeTimeout, device)
+	// Verify connectivity via an isolated temporary device prober BEFORE
+	// configuring the serving egress controller, so proxy sockets fail closed
+	// until the tunnel is proven healthy.
+	prober, cleanupRoute, err := health.NewDeviceProber(s.mgr.cfg.HealthAddr, s.mgr.cfg.ProbeTimeout, device)
 	if err != nil {
-		return failStandby(err)
+		return fail(fmt.Errorf("%w: %v", errLocalFailure, err))
 	}
-	defer cleanupRoute()
+	var cleanupOnce sync.Once
+	runCleanup := func() { cleanupOnce.Do(cleanupRoute) }
+	defer runCleanup()
+	// On failure, release the probe route BEFORE stopping OpenVPN so another
+	// concurrent slot reusing the same utunN device cannot inherit a stale ref.
+	failWithCleanup := func(err error) error {
+		runCleanup()
+		return fail(err)
+	}
 
-	tries := m.cfg.InitialProbeTries
+	tries := s.mgr.cfg.InitialProbeTries
 	if tries < 1 {
 		tries = 1
 	}
@@ -217,51 +122,163 @@ func (m *Manager) switchTo(ctx context.Context, n *node.Node) error {
 			break
 		}
 		lastErr = probeErr
-		logx.Warn("standby probe failed", "host", n.HostName, "try", i+1, "err", probeErr)
-		if i+1 < tries && !sleepCtx(ctx, m.cfg.ProbeInterval) {
-			return failStandby(ctx.Err())
+		logx.Warn("initial probe failed", "group", s.id, "host", n.HostName, "try", i+1, "err", probeErr)
+		if i+1 < tries && !sleepCtx(ctx, s.mgr.cfg.ProbeInterval) {
+			return failWithCleanup(ctx.Err())
 		}
 	}
 	if !healthy {
-		return failStandby(fmt.Errorf("initial probe degraded: %v", lastErr))
+		return failWithCleanup(fmt.Errorf("initial probe degraded: %v", lastErr))
 	}
-	logx.Info("standby probe ok", "host", n.HostName)
 
-	logx.Info("cutting over", "from", from, "to", n.HostName, "device", device)
-	if err := m.cutOver(next); err != nil {
-		return failStandby(err)
+	if s.egress.Isolated() {
+		if err := s.egress.Configure(device); err != nil {
+			return failWithCleanup(fmt.Errorf("%w: configure tunnel egress: %v", errLocalFailure, err))
+		}
 	}
-	m.adoptTunnel(next, n)
-	m.markNodeAlive(n)
-	m.setState(StateConnected, n.HostName)
-	logx.Info("handoff complete", "host", n.HostName, "remote", n.RemoteAddr())
+
+	s.setCurrent(n)
+	s.clearTarget()
+	s.mgr.markNodeAlive(n)
+	s.setState(StateConnected, n.HostName)
+	logx.Info("tunnel healthy", "group", s.id, "host", n.HostName, "remote", n.RemoteAddr(), "device", device)
 	return nil
 }
 
-func (m *Manager) cutOver(next *tunnel.Tunnel) error {
+// switchTo brings up a route-nopull standby tunnel and cuts over only after
+// handshake and health checks succeed. On failure the serving tunnel is kept.
+func (s *tunnelSlot) switchTo(ctx context.Context, n *node.Node) error {
+	from := ""
+	if cur := s.currentNode(); cur != nil {
+		from = cur.HostName
+	}
+	s.setTarget(n)
+	s.setState(StateConnecting, n.HostName)
+	logx.Info("preparing tunnel handoff", "group", s.id, "from", from, "to", n.HostName)
+
+	fail := func(err error) error {
+		s.clearTarget()
+		if cur := s.currentNode(); cur != nil && s.liveTunnel() {
+			s.setState(StateConnected, cur.HostName)
+		}
+		logx.Warn("standby failed, keeping current tunnel", "group", s.id, "host", n.HostName, "err", err)
+		return err
+	}
+
+	cfgPath, authPath, err := s.prepareFiles(n)
+	if err != nil {
+		return fail(fmt.Errorf("%w: prepare files: %v", errLocalFailure, err))
+	}
+
+	next := tunnel.New()
+	if err := next.Start(tunnel.Options{
+		ConfigFile:  cfgPath,
+		AuthFile:    authPath,
+		RouteNoPull: true,
+	}); err != nil {
+		return fail(fmt.Errorf("%w: spawn standby openvpn: %v", errLocalFailure, err))
+	}
+
+	failStandby := func(err error) error {
+		_ = next.Stop()
+		return fail(err)
+	}
+
+	if err := next.WaitHandshakeContext(ctx, s.mgr.cfg.ConnectTimeout); err != nil {
+		if errors.Is(err, tunnel.ErrTunUnavailable) {
+			return failStandby(fmt.Errorf("%w: %v", errLocalFailure, err))
+		}
+		return failStandby(err)
+	}
+	logx.Info("standby handshake ok", "group", s.id, "host", n.HostName, "device", next.Device())
+
+	if !sleepCtx(ctx, s.mgr.cfg.ProbeSettle) {
+		return failStandby(ctx.Err())
+	}
+	device := next.Device()
+	if device == "" {
+		return failStandby(errors.New("OpenVPN did not report a tunnel device"))
+	}
+
+	prober, cleanupRoute, err := health.NewDeviceProber(s.mgr.cfg.HealthAddr, s.mgr.cfg.ProbeTimeout, device)
+	if err != nil {
+		return failStandby(fmt.Errorf("%w: %v", errLocalFailure, err))
+	}
+	var cleanupOnce sync.Once
+	runCleanup := func() { cleanupOnce.Do(cleanupRoute) }
+	defer runCleanup()
+	failStandbyWithCleanup := func(err error) error {
+		runCleanup()
+		return failStandby(err)
+	}
+
+	tries := s.mgr.cfg.InitialProbeTries
+	if tries < 1 {
+		tries = 1
+	}
+	var lastErr error
+	healthy := false
+	for i := 0; i < tries; i++ {
+		probeErr := prober.Check(ctx)
+		if probeErr == nil {
+			healthy = true
+			break
+		}
+		lastErr = probeErr
+		logx.Warn("standby probe failed", "group", s.id, "host", n.HostName, "try", i+1, "err", probeErr)
+		if i+1 < tries && !sleepCtx(ctx, s.mgr.cfg.ProbeInterval) {
+			return failStandbyWithCleanup(ctx.Err())
+		}
+	}
+	if !healthy {
+		return failStandbyWithCleanup(fmt.Errorf("initial probe degraded: %v", lastErr))
+	}
+	logx.Info("standby probe ok", "group", s.id, "host", n.HostName)
+
+	logx.Info("cutting over", "group", s.id, "from", from, "to", n.HostName, "device", device)
+	if err := s.cutOver(next); err != nil {
+		return failStandbyWithCleanup(fmt.Errorf("%w: %v", errLocalFailure, err))
+	}
+	s.adoptTunnel(next, n)
+	s.mgr.markNodeAlive(n)
+	s.setState(StateConnected, n.HostName)
+	logx.Info("handoff complete", "group", s.id, "host", n.HostName, "remote", n.RemoteAddr())
+	return nil
+}
+
+func (s *tunnelSlot) cutOver(next *tunnel.Tunnel) error {
 	device := next.Device()
 	if device == "" {
 		return errors.New("OpenVPN did not report a tunnel device")
 	}
-	if m.cfg.NetworkMode == "host" {
-		return m.egress.Switch(device)
+	if s.egress.Isolated() {
+		return s.egress.Switch(device)
 	}
-	return egress.ReplaceDefaultDev(device)
+	return nil
 }
 
-func (m *Manager) adoptTunnel(next *tunnel.Tunnel, n *node.Node) {
-	old := m.tun
-	m.tun = next
-	m.mu.Lock()
-	m.current = cloneNode(n)
-	m.target = nil
-	m.mu.Unlock()
+func (s *tunnelSlot) adoptTunnel(next *tunnel.Tunnel, n *node.Node) {
+	old := s.tun
+	s.tun = next
+	s.mu.Lock()
+	s.current = cloneNode(n)
+	s.target = nil
+	s.mu.Unlock()
 	if old != nil {
 		_ = old.Stop()
 	}
-	if m.cfg.NetworkMode == "container" {
-		if err := egress.ReplaceDefaultDev(next.Device()); err != nil {
-			logx.Warn("reassert default route after handoff", "device", next.Device(), "err", err)
-		}
-	}
+}
+
+// Thin default-group wrappers preserved for existing unit tests.
+func (m *Manager) currentNode() *node.Node      { return m.defaultSlot.currentNode() }
+func (m *Manager) setCurrent(n *node.Node)      { m.defaultSlot.setCurrent(n) }
+func (m *Manager) setTarget(n *node.Node)       { m.defaultSlot.setTarget(n) }
+func (m *Manager) adoptTunnel(t *tunnel.Tunnel, n *node.Node) {
+	m.defaultSlot.adoptTunnel(t, n)
+}
+func (m *Manager) measureLiveLatency(ctx context.Context, n *node.Node) {
+	m.defaultSlot.measureLiveLatency(ctx, n)
+}
+func (m *Manager) prepareFiles(n *node.Node) (string, string, error) {
+	return m.defaultSlot.prepareFiles(n)
 }

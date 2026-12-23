@@ -19,6 +19,11 @@ import (
 	"conduitvpn/internal/logx"
 )
 
+// ErrTunUnavailable indicates the host/container cannot open a TUN device
+// (e.g. missing /dev/net/tun or insufficient privileges), which is a local
+// runtime failure rather than a remote node failure.
+var ErrTunUnavailable = errors.New("tun device unavailable")
+
 type EventType int
 
 const (
@@ -189,7 +194,7 @@ func (t *Tunnel) WaitHandshakeContext(ctx context.Context, timeout time.Duration
 			case EventAuthFail:
 				return fmt.Errorf("authentication failed: %s", ev.Line)
 			case EventTunFail:
-				return fmt.Errorf("tun device unavailable: %s", ev.Line)
+				return fmt.Errorf("%w: %s", ErrTunUnavailable, ev.Line)
 			case EventFatal:
 				return fmt.Errorf("openvpn fatal: %s", ev.Line)
 			case EventExit:

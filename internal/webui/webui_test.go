@@ -11,6 +11,7 @@ import (
 	"testing/fstest"
 
 	"conduitvpn/internal/config"
+	"conduitvpn/internal/inbound"
 	"conduitvpn/internal/manager"
 	"conduitvpn/internal/node"
 	"conduitvpn/internal/purity"
@@ -25,6 +26,7 @@ func TestStaticAssetVersionStable(t *testing.T) {
 		"static/styles.css":                 &fstest.MapFile{Data: []byte("styles")},
 		"static/i18n.js":                    &fstest.MapFile{Data: []byte("i18n script")},
 		"static/theme.js":                   &fstest.MapFile{Data: []byte("theme script")},
+		"static/qr.js":                      &fstest.MapFile{Data: []byte("qr script")},
 		"static/app.js":                     &fstest.MapFile{Data: []byte("app")},
 		"static/login.js":                   &fstest.MapFile{Data: []byte("login script")},
 		"static/brand-mark.png":             &fstest.MapFile{Data: []byte("brand mark")},
@@ -54,6 +56,7 @@ func TestStaticAssetVersionChangesWithContent(t *testing.T) {
 		"static/styles.css":                 &fstest.MapFile{Data: []byte("styles")},
 		"static/i18n.js":                    &fstest.MapFile{Data: []byte("i18n script")},
 		"static/theme.js":                   &fstest.MapFile{Data: []byte("theme script")},
+		"static/qr.js":                      &fstest.MapFile{Data: []byte("qr script")},
 		"static/app.js":                     &fstest.MapFile{Data: []byte("app")},
 		"static/login.js":                   &fstest.MapFile{Data: []byte("login script")},
 		"static/brand-mark.png":             &fstest.MapFile{Data: []byte("brand mark")},
@@ -141,7 +144,7 @@ func TestEmbeddedI18nUI(t *testing.T) {
 }
 
 func TestEmbeddedScriptsDoNotUseHTMLInjection(t *testing.T) {
-	for _, name := range []string{"static/i18n.js", "static/theme.js", "static/app.js", "static/login.js"} {
+	for _, name := range []string{"static/i18n.js", "static/theme.js", "static/qr.js", "static/app.js", "static/login.js"} {
 		data, err := staticFS.ReadFile(name)
 		if err != nil {
 			t.Fatal(err)
@@ -660,5 +663,391 @@ func TestEmbeddedSwitchHintUI(t *testing.T) {
 	}
 	if strings.Count(string(i18n), `"card.switching"`) < 3 {
 		t.Fatal("i18n.js missing card.switching in all languages")
+	}
+}
+
+func TestAPIRouteGroupsCRUDAndSanitization(t *testing.T) {
+	dir := t.TempDir()
+	store := state.NewStore(dir)
+	if _, _, err := store.EnsureAuth(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{DataDir: dir, Demo: true}
+	s := New(cfg, store, manager.NewDemo(cfg))
+
+	// GET /api/route-groups returns the default group.
+	w := httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/route-groups", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /api/route-groups status=%d body=%s", w.Code, w.Body.String())
+	}
+	var groups []manager.RouteGroupSnapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &groups); err != nil {
+		t.Fatalf("decode route groups: %v", err)
+	}
+	if len(groups) != 1 || groups[0].ID != state.DefaultRouteGroupID {
+		t.Fatalf("initial route groups = %+v", groups)
+	}
+
+	// POST /api/route-groups creates a new country group (enabled defaults to true).
+	createBody := bytes.NewBufferString(`{"id":"jp","name":"Japan","mode":"country","country":"jp"}`)
+	w = httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/route-groups", createBody))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("POST /api/route-groups status=%d body=%s", w.Code, w.Body.String())
+	}
+	var created manager.RouteGroupSnapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created group: %v", err)
+	}
+	if created.ID != "jp" || created.Country != "JP" || !created.Enabled || created.CurrentNode == nil || created.CurrentNode.CountryShort != "JP" {
+		t.Fatalf("created group = %+v", created)
+	}
+
+	// Duplicate creation returns 409 Conflict.
+	w = httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/route-groups", bytes.NewBufferString(`{"id":"jp","mode":"auto"}`)))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("duplicate create status=%d, want 409", w.Code)
+	}
+
+	// PUT /api/route-groups/jp disables the group while preserving omitted fields.
+	w = httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/route-groups/jp", bytes.NewBufferString(`{"enabled":false}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT /api/route-groups/jp status=%d body=%s", w.Code, w.Body.String())
+	}
+	var updated manager.RouteGroupSnapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &updated); err != nil {
+		t.Fatalf("decode updated group: %v", err)
+	}
+	if updated.Enabled || updated.Country != "JP" || updated.State != string(manager.StateIdle) {
+		t.Fatalf("updated group = %+v", updated)
+	}
+
+	// GET /api/state includes route_groups.
+	w = httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/state", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"route_groups"`) {
+		t.Fatalf("GET /api/state missing route_groups: status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// DELETE default group is rejected with 400.
+	w = httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/route-groups/default", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("DELETE default status=%d, want 400", w.Code)
+	}
+
+	// DELETE custom group succeeds.
+	w = httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/route-groups/jp", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("DELETE jp status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// Sanitizer strips ConfigText from route group snapshots.
+	dirty := manager.Snapshot{
+		CurrentNode: &node.Node{HostName: "a", ConfigText: "SECRET-A"},
+		RouteGroups: []manager.RouteGroupSnapshot{
+			{
+				ID:          "default",
+				CurrentNode: &node.Node{HostName: "a", ConfigText: "SECRET-A"},
+				TargetNode:  &node.Node{HostName: "b", ConfigText: "SECRET-B"},
+			},
+		},
+	}
+	clean := sanitizeSnapshot(dirty)
+	raw, _ := json.Marshal(clean)
+	if strings.Contains(string(raw), "SECRET-") {
+		t.Fatalf("sanitizeSnapshot leaked config: %s", raw)
+	}
+}
+
+func TestAPIInboundsCRUDToggleAndRouteGroupProtection(t *testing.T) {
+	dir := t.TempDir()
+	store := state.NewStore(dir)
+	if _, _, err := store.EnsureAuth(); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Config{DataDir: dir, Demo: true, UIPort: 8787, LocalProxyHost: "127.0.0.1", LocalProxyPort: 7928}
+	mgr := manager.NewDemo(cfg)
+	im := inbound.New(cfg, store, mgr)
+	mgr.SetGroupInUseFunc(im.HasBoundGroup)
+
+	s := New(cfg, store, mgr)
+	s.SetInbounds(im)
+
+	// Create a Japan route group first.
+	w := httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/route-groups", bytes.NewBufferString(`{"id":"jp","name":"Japan","mode":"country","country":"JP"}`)))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create jp group status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// Create a VLESS WS+TLS inbound bound to "jp".
+	req := httptest.NewRequest(http.MethodPost, "/api/inbounds?host=vpn.example.com", bytes.NewBufferString(`{
+		"id":"vless-jp",
+		"name":"Japan VLESS",
+		"protocol":"vless",
+		"listen":"0.0.0.0",
+		"port":8443,
+		"route_group_id":"jp",
+		"transport":"ws",
+		"ws_path":"/ws"
+	}`))
+	w = httptest.NewRecorder()
+	s.api.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("POST /api/inbounds status=%d body=%s", w.Code, w.Body.String())
+	}
+	var created inbound.Snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode created inbound: %v", err)
+	}
+	if created.ID != "vless-jp" || !created.Enabled || created.Status != inbound.StatusListening || created.UUID == "" {
+		t.Fatalf("created inbound = %+v", created)
+	}
+	if !strings.HasPrefix(created.ShareURIs["vless"], "vless://") || !strings.Contains(created.ShareURIs["vless"], "vpn.example.com:8443") {
+		t.Fatalf("unexpected share uri: %+v", created.ShareURIs)
+	}
+
+	// Create a VMess TCP inbound on another port.
+	w = httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/inbounds", bytes.NewBufferString(`{
+		"id":"vmess-def",
+		"protocol":"vmess",
+		"listen":"0.0.0.0",
+		"port":10086,
+		"route_group_id":"default",
+		"transport":"tcp"
+	}`)))
+	if w.Code != http.StatusCreated {
+		t.Fatalf("POST vmess status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// Port conflict on TCP 8443 returns 409 Conflict.
+	w = httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/inbounds", bytes.NewBufferString(`{
+		"id":"vmess-dup",
+		"protocol":"vmess",
+		"listen":"0.0.0.0",
+		"port":8443,
+		"route_group_id":"default"
+	}`)))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("port conflict status=%d, want 409", w.Code)
+	}
+
+	// Deleting route group "jp" while bound to vless-jp returns 409 Conflict.
+	w = httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/route-groups/jp", nil))
+	if w.Code != http.StatusConflict {
+		t.Fatalf("delete bound route group status=%d, want 409", w.Code)
+	}
+
+	// Toggle vless-jp off via /toggle endpoint.
+	w = httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodPost, "/api/inbounds/vless-jp/toggle", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("toggle off status=%d body=%s", w.Code, w.Body.String())
+	}
+	var toggled inbound.Snapshot
+	if err := json.Unmarshal(w.Body.Bytes(), &toggled); err != nil {
+		t.Fatal(err)
+	}
+	if toggled.Enabled || toggled.Status != inbound.StatusStopped {
+		t.Fatalf("toggled off = %+v", toggled)
+	}
+
+	// PUT updates route group binding and re-enables.
+	w = httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodPut, "/api/inbounds/vless-jp", bytes.NewBufferString(`{"enabled":true,"route_group_id":"default"}`)))
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT vless-jp status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// GET /api/state includes credential-free inbound summaries (no UUID leak).
+	w = httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/state", nil))
+	stateBody := w.Body.String()
+	if w.Code != http.StatusOK || !strings.Contains(stateBody, `"inbounds"`) {
+		t.Fatalf("GET /api/state missing inbounds: %d %s", w.Code, stateBody)
+	}
+	if strings.Contains(stateBody, created.UUID) {
+		t.Fatalf("GET /api/state leaked inbound UUID: %s", stateBody)
+	}
+
+	// Now "jp" has no bound inbounds and can be deleted cleanly.
+	w = httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/route-groups/jp", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("delete unbound jp group status=%d body=%s", w.Code, w.Body.String())
+	}
+
+	// DELETE vless-jp succeeds.
+	w = httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodDelete, "/api/inbounds/vless-jp", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("DELETE vless-jp status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestEmbeddedMultiPortAndRouteGroupUI(t *testing.T) {
+	page, err := staticFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`<h1 class="sr-only"`,
+		`id="conn-banner"`,
+		`id="view-tabs"`,
+		`id="route-groups-panel"`,
+		`id="inbounds-panel"`,
+		`id="group-dialog"`,
+		`id="inbound-dialog"`,
+		`id="if-access-scope"`,
+		`id="if-advanced"`,
+		`id="share-dialog"`,
+		`id="share-stale-note"`,
+		`id="share-listen-warn"`,
+		`id="share-qr-wrap"`,
+		`id="if-proto-guide"`,
+		`id="btn-route-reset"`,
+		`id="node-sort-mobile"`,
+		`id="btn-blacklist-nodes"`,
+		`src="./qr.js?v=__VER__"`,
+		`id="confirm-dialog"`,
+		`id="toast-region"`,
+		`id="log-search"`,
+		`id="btn-clear-node-filters"`,
+		`aria-sort="ascending"`,
+		`role="radiogroup"`,
+		`value="vless"`,
+		`value="vmess"`,
+		`value="hysteria2"`,
+	} {
+		if !strings.Contains(string(page), want) {
+			t.Fatalf("index.html missing %q", want)
+		}
+	}
+	if strings.Index(string(page), `id="route-groups-panel"`) > strings.Index(string(page), `id="inbounds-panel"`) {
+		t.Fatal("route-groups-panel must appear before inbounds-panel")
+	}
+	if strings.Index(string(page), `id="btn-confirm-cancel"`) > strings.Index(string(page), `id="btn-confirm-ok"`) {
+		t.Fatal("confirm-dialog Cancel button must precede dangerous Confirm button in DOM order")
+	}
+
+	app, err := staticFS.ReadFile("static/app.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"./api/route-groups",
+		"./api/inbounds",
+		"/toggle",
+		"openShareDialog",
+		"editInboundByID",
+		"openConfirmDialog",
+		"showToast",
+		"nextAvailablePort",
+		"patchRouteGroupRow",
+		"patchInboundRow",
+		"apiFetch",
+		"computeGatewayHealthState",
+		"copyPrimaryShareURI",
+		"logMatchesFilters",
+		"isLoopbackListen",
+		"isInvalidShareHost",
+		"latSeriesByGroup",
+		"routeDraftsByGroup",
+		"recomputeRouteDraftDirty",
+		"syncShareStaleState",
+		"seedTableLoadingSkeleton",
+		"ResizeObserver",
+		"canQuickCopyInbound",
+		"rg-select-btn",
+		"formatCompactScore",
+		`e.code === "Digit1"`,
+		"window.ConduitQR",
+		"if (Array.isArray(snap.inbounds))",
+	} {
+		if !strings.Contains(string(app), want) {
+			t.Fatalf("app.js missing %q", want)
+		}
+	}
+	if strings.Contains(string(app), "Array.isArray(snap.inbounds) && snap.inbounds.length > 0") {
+		t.Fatal("app.js must not skip mergeInboundSummaries when snap.inbounds is empty")
+	}
+	if strings.Contains(string(app), "window.confirm(") {
+		t.Fatal("app.js should use unified confirm-dialog instead of window.confirm")
+	}
+
+	i18n, err := staticFS.ReadFile("static/i18n.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{
+		`"inbounds.section"`, `"groups.section"`, `"share.title"`, `"proto.vless"`, `"proto.vmess"`,
+		`"tabs.gateway"`, `"tabs.nodes"`, `"tabs.logs"`, `"form.advanced"`, `"share.loopbackWarn"`,
+	} {
+		if strings.Count(string(i18n), key) < 3 {
+			t.Fatalf("i18n.js missing %s across all 3 locales", key)
+		}
+	}
+}
+
+func TestSSEStateIncludesEmptyInboundsArray(t *testing.T) {
+	dir := t.TempDir()
+	cfg := config.Config{DataDir: dir, Demo: true, NetworkMode: "host", UIPort: 8787, LocalProxyPort: 7928, LocalProxyHost: "127.0.0.1"}
+	st := state.NewStore(dir)
+	mgr := manager.NewDemo(cfg)
+
+	// Without an inbound manager attached, "inbounds" remains omitted, while network_mode is exposed.
+	sNoInbounds := New(cfg, st, mgr)
+	rawNoInbounds, err := json.Marshal(sNoInbounds.sseStatePayload())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(rawNoInbounds), `"inbounds"`) {
+		t.Fatalf("expected inbounds omitted when nil, got %s", rawNoInbounds)
+	}
+	if !strings.Contains(string(rawNoInbounds), `"network_mode":"host"`) {
+		t.Fatalf("expected network_mode in SSE payload, got %s", rawNoInbounds)
+	}
+
+	// With an inbound manager whose last inbound was deleted, SSE must emit
+	// an explicit empty array so connected clients clear stale rows.
+	im := inbound.New(cfg, st, mgr)
+	for _, item := range im.List("") {
+		if err := im.Delete(item.ID); err != nil {
+			t.Fatalf("delete initial inbound %s: %v", item.ID, err)
+		}
+	}
+	s := New(cfg, st, mgr)
+	s.SetInbounds(im)
+	raw, err := json.Marshal(s.sseStatePayload())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"inbounds":[]`) {
+		t.Fatalf("expected explicit empty inbounds array in SSE payload, got %s", raw)
+	}
+	if !strings.Contains(string(raw), `"ui_port":8787`) || !strings.Contains(string(raw), `"proxy_port":7928`) {
+		t.Fatalf("expected ui_port and proxy_port in SSE payload, got %s", raw)
+	}
+
+	// Invalid ?host= query parameter must be rejected with 400 invalid_host.
+	wBadHost := httptest.NewRecorder()
+	s.api.ServeHTTP(wBadHost, httptest.NewRequest(http.MethodGet, "/api/inbounds?host=evil.com%3Fsecurity%3Dnone%23", nil))
+	if wBadHost.Code != http.StatusBadRequest || !strings.Contains(wBadHost.Body.String(), `"invalid_host"`) {
+		t.Fatalf("invalid share host status=%d body=%s", wBadHost.Code, wBadHost.Body.String())
+	}
+
+	// GET /api/state also exposes network_mode.
+	w := httptest.NewRecorder()
+	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/state", nil))
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"network_mode":"host"`) {
+		t.Fatalf("GET /api/state missing network_mode: %d %s", w.Code, w.Body.String())
 	}
 }

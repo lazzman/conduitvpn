@@ -268,3 +268,120 @@ func TestPurityCacheCorruptFile(t *testing.T) {
 		t.Fatal("corrupt load should still return a map")
 	}
 }
+
+func TestRouteGroupsRoundTripAndPermissions(t *testing.T) {
+	s := NewStore(t.TempDir())
+	want := []RouteGroup{
+		{ID: DefaultRouteGroupID, Name: "Default", Mode: "auto", Enabled: true},
+		{ID: "jp", Name: "Japan", Mode: "country", Country: "JP", Enabled: true},
+		{ID: "us-fixed", Name: "US Fixed", Mode: "fixed", Node: "vpn-us-01", Enabled: false},
+	}
+	if err := s.SaveRouteGroups(want); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(s.RouteGroupsPath())
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("route_groups mode = %v, err = %v", info.Mode(), err)
+	}
+	got, err := s.LoadRouteGroups()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("len(groups) = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("group[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestRouteGroupsEmptyListIsStableJSONArray(t *testing.T) {
+	s := NewStore(t.TempDir())
+	if err := s.SaveRouteGroups(nil); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(s.RouteGroupsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(data)) != "[]" {
+		t.Fatalf("empty route_groups = %q, want []", string(data))
+	}
+}
+
+func TestInboundsRoundTripAndPermissions(t *testing.T) {
+	s := NewStore(t.TempDir())
+	want := []Inbound{
+		{
+			ID:           "default-mixed",
+			Name:         "Default HTTP/SOCKS5",
+			Protocol:     "mixed",
+			Enabled:      true,
+			Listen:       "127.0.0.1",
+			Port:         7928,
+			RouteGroupID: DefaultRouteGroupID,
+		},
+		{
+			ID:           "vless-jp",
+			Name:         "Japan VLESS WS",
+			Protocol:     "vless",
+			Enabled:      true,
+			Listen:       "0.0.0.0",
+			Port:         8443,
+			RouteGroupID: "jp",
+			UUID:         "11111111-2222-4333-8444-555555555555",
+			Transport:    "ws",
+			WSPath:       "/ws",
+			WSHost:       "cdn.example.com",
+			TLS:          true,
+			ServerName:   "cdn.example.com",
+		},
+		{
+			ID:           "vmess-us",
+			Name:         "US VMess TCP",
+			Protocol:     "vmess",
+			Enabled:      false,
+			Listen:       "0.0.0.0",
+			Port:         10086,
+			RouteGroupID: "us",
+			UUID:         "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee",
+			Transport:    "tcp",
+			TLS:          false,
+		},
+	}
+	if err := s.SaveInbounds(want); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(s.InboundsPath())
+	if err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("inbounds mode = %v, err = %v", info.Mode(), err)
+	}
+	got, err := s.LoadInbounds()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("len(inbounds) = %d, want %d", len(got), len(want))
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("inbound[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestInboundsEmptyListIsStableJSONArray(t *testing.T) {
+	s := NewStore(t.TempDir())
+	if err := s.SaveInbounds(nil); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(s.InboundsPath())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.TrimSpace(string(data)) != "[]" {
+		t.Fatalf("empty inbounds = %q, want []", string(data))
+	}
+}

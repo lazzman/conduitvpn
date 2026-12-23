@@ -5,6 +5,8 @@ package proxy
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"net"
 	"strconv"
 	"sync"
@@ -25,9 +27,14 @@ type Server struct {
 	maxConns int
 	egress   *egress.Controller
 
+	ctx    context.Context
+	cancel context.CancelFunc
+
 	mu       sync.Mutex
 	listener net.Listener
 	limit    chan struct{}
+	conns    map[net.Conn]struct{}
+	wg       sync.WaitGroup
 	closed   bool
 }
 
@@ -35,6 +42,7 @@ func New(host string, port int, user, pass, dnsServer string, maxConns int, egre
 	if maxConns < 1 {
 		maxConns = 512
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Server{
 		host:     host,
 		port:     port,
@@ -45,6 +53,9 @@ func New(host string, port int, user, pass, dnsServer string, maxConns int, egre
 		maxConns: maxConns,
 		limit:    make(chan struct{}, maxConns),
 		egress:   egressCtl,
+		ctx:      ctx,
+		cancel:   cancel,
+		conns:    make(map[net.Conn]struct{}),
 	}
 }
 
@@ -64,23 +75,75 @@ func (s *Server) Start() error {
 		return err
 	}
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = ln.Close()
+		return errors.New("proxy server closed")
+	}
 	s.listener = ln
+	s.wg.Add(1)
 	s.mu.Unlock()
-	go s.acceptLoop(ln)
+	go func() {
+		defer s.wg.Done()
+		s.acceptLoop(ln)
+	}()
 	return nil
 }
 
+// Close stops accepting new connections, cancels in-flight dials, immediately
+// closes all active client and upstream sockets, and waits for handler
+// goroutines to exit so disabled/rebound inbounds cannot keep forwarding.
 func (s *Server) Close() error {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.closed {
+		s.mu.Unlock()
+		s.wg.Wait()
 		return nil
 	}
 	s.closed = true
-	if s.listener != nil {
-		return s.listener.Close()
+	ln := s.listener
+	cancel := s.cancel
+	active := make([]net.Conn, 0, len(s.conns))
+	for conn := range s.conns {
+		active = append(active, conn)
 	}
-	return nil
+	clear(s.conns)
+	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	var err error
+	if ln != nil {
+		err = ln.Close()
+	}
+	for _, conn := range active {
+		_ = conn.Close()
+	}
+	s.wg.Wait()
+	return err
+}
+
+func (s *Server) trackConn(conn net.Conn) bool {
+	if conn == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return false
+	}
+	s.conns[conn] = struct{}{}
+	return true
+}
+
+func (s *Server) untrackConn(conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	s.mu.Lock()
+	delete(s.conns, conn)
+	s.mu.Unlock()
 }
 
 func (s *Server) acceptLoop(ln net.Listener) {
@@ -104,8 +167,22 @@ func (s *Server) acceptLoop(ln net.Listener) {
 			_ = conn.Close()
 			continue
 		}
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			<-s.limit
+			_ = conn.Close()
+			return
+		}
+		s.conns[conn] = struct{}{}
+		s.wg.Add(1)
+		s.mu.Unlock()
 		go func() {
-			defer func() { <-s.limit }()
+			defer func() {
+				s.untrackConn(conn)
+				<-s.limit
+				s.wg.Done()
+			}()
 			s.handle(conn)
 		}()
 	}

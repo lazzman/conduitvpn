@@ -4,9 +4,12 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/base64"
+	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"testing"
+	"time"
 
 	"conduitvpn/internal/egress"
 )
@@ -107,4 +110,82 @@ func readFull(conn net.Conn, b []byte) (int, error) {
 		total += n
 	}
 	return total, nil
+}
+
+func TestServerCloseTerminatesActiveConnectRelay(t *testing.T) {
+	// Local echo target that keeps connections open until closed.
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(conn net.Conn) {
+				defer conn.Close()
+				_, _ = io.Copy(conn, conn)
+			}(c)
+		}
+	}()
+
+	srv := New("127.0.0.1", 0, "", "", "8.8.8.8", 16, egress.New("container"))
+	if err := srv.Start(); err != nil {
+		t.Fatal(err)
+	}
+
+	client, err := net.DialTimeout("tcp", srv.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	req := fmt.Sprintf("CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", echoLn.Addr().String(), echoLn.Addr().String())
+	if _, err := client.Write([]byte(req)); err != nil {
+		t.Fatal(err)
+	}
+	br := bufio.NewReader(client)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !bytes.Contains([]byte(statusLine), []byte("200")) {
+		t.Fatalf("unexpected CONNECT response: %q err=%v", statusLine, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatal(err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	// Verify relay is live before Close.
+	if _, err := client.Write([]byte("ping")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 4)
+	if _, err := io.ReadFull(br, buf); err != nil || string(buf) != "ping" {
+		t.Fatalf("echo before close failed: %q err=%v", string(buf), err)
+	}
+
+	// Close must forcefully terminate the active relay and return promptly.
+	closeDone := make(chan error, 1)
+	go func() { closeDone <- srv.Close() }()
+	select {
+	case err := <-closeDone:
+		if err != nil {
+			t.Fatalf("Close returned error: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close hung waiting on active CONNECT session")
+	}
+
+	// Subsequent reads/writes on the old client connection must fail.
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	_, readErr := br.ReadByte()
+	if readErr == nil {
+		t.Fatal("expected old CONNECT session to be closed after Server.Close()")
+	}
 }

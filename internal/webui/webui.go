@@ -26,6 +26,7 @@ import (
 	"time"
 
 	"conduitvpn/internal/config"
+	"conduitvpn/internal/inbound"
 	"conduitvpn/internal/logx"
 	"conduitvpn/internal/manager"
 	"conduitvpn/internal/node"
@@ -43,6 +44,7 @@ var versionedAssets = []string{
 	"static/styles.css",
 	"static/theme.js",
 	"static/i18n.js",
+	"static/qr.js",
 	"static/app.js",
 	"static/login.js",
 	"static/brand-mark.png",
@@ -89,11 +91,12 @@ type loginAttempt struct {
 }
 
 type Server struct {
-	cfg    config.Config
-	store  *state.Store
-	mgr    *manager.Manager
-	secret string
-	tls    bool
+	cfg      config.Config
+	store    *state.Store
+	mgr      *manager.Manager
+	inbounds *inbound.Manager
+	secret   string
+	tls      bool
 
 	ln  net.Listener
 	srv *http.Server
@@ -131,9 +134,16 @@ func New(cfg config.Config, store *state.Store, mgr *manager.Manager) *Server {
 func (s *Server) SecretPath() string { return s.secret }
 func (s *Server) Addr() net.Addr     { return s.ln.Addr() }
 
+// SetInbounds attaches the dynamic multi-protocol inbound manager to the web UI.
+func (s *Server) SetInbounds(im *inbound.Manager) { s.inbounds = im }
+
 func (s *Server) registerAPI() {
 	s.api.HandleFunc("/api/state", s.apiState)
 	s.api.HandleFunc("/api/route", s.apiRoute)
+	s.api.HandleFunc("/api/route-groups", s.apiRouteGroups)
+	s.api.HandleFunc("/api/route-groups/", s.apiRouteGroupItem)
+	s.api.HandleFunc("/api/inbounds", s.apiInbounds)
+	s.api.HandleFunc("/api/inbounds/", s.apiInboundItem)
 	s.api.HandleFunc("/api/vpngate-sources", s.apiVPNGateSources)
 	s.api.HandleFunc("/api/nodes", s.apiNodes)
 	s.api.HandleFunc("/api/blacklist", s.apiBlacklist)
@@ -497,12 +507,348 @@ func (s *Server) apiState(w http.ResponseWriter, r *http.Request) {
 		"uptime_sec":      snap.UptimeSec,
 		"proxy_port":      s.cfg.LocalProxyPort,
 		"ui_port":         s.cfg.UIPort,
+		"network_mode":    s.cfg.NetworkMode,
 		"route_mode":      snap.RouteMode,
 		"route_country":   snap.RouteCountry,
 		"route_node":      snap.RouteNode,
 		"purity_pending":  snap.PurityPending,
+		"route_groups":    sanitizeRouteGroups(snap.RouteGroups),
+	}
+	if s.inbounds != nil {
+		payload["inbounds"] = s.inbounds.Summaries()
 	}
 	writeJSON(w, http.StatusOK, payload)
+}
+
+func requestShareHost(r *http.Request) (string, bool) {
+	if raw := strings.TrimSpace(r.URL.Query().Get("host")); raw != "" {
+		clean, ok := inbound.ValidateShareHost(raw)
+		return clean, ok
+	}
+	clean, ok := inbound.ValidateShareHost(r.Host)
+	if !ok {
+		return "", true
+	}
+	return clean, true
+}
+
+func (s *Server) apiInbounds(w http.ResponseWriter, r *http.Request) {
+	if s.inbounds == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "inbounds_unavailable", "inbound manager is not initialized")
+		return
+	}
+	shareHost, ok := requestShareHost(r)
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "invalid_host", "invalid share host")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, s.inbounds.List(shareHost))
+	case http.MethodPost:
+		var body struct {
+			ID           string `json:"id"`
+			Name         string `json:"name"`
+			Protocol     string `json:"protocol"`
+			Enabled      *bool  `json:"enabled"`
+			Listen       string `json:"listen"`
+			Port         int    `json:"port"`
+			RouteGroupID string `json:"route_group_id"`
+			Username     string `json:"username"`
+			Password     string `json:"password"`
+			UUID         string `json:"uuid"`
+			Transport    string `json:"transport"`
+			WSPath       string `json:"ws_path"`
+			WSHost       string `json:"ws_host"`
+			TLS          bool   `json:"tls"`
+			ServerName   string `json:"server_name"`
+			TLSCertPath  string `json:"tls_cert_path"`
+			TLSKeyPath   string `json:"tls_key_path"`
+			ObfsPassword string `json:"obfs_password"`
+		}
+		if err := decodeJSON(w, r, &body); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid_json", "bad json")
+			return
+		}
+		enabled := true
+		if body.Enabled != nil {
+			enabled = *body.Enabled
+		}
+		created, err := s.inbounds.Create(state.Inbound{
+			ID:           body.ID,
+			Name:         body.Name,
+			Protocol:     body.Protocol,
+			Enabled:      enabled,
+			Listen:       body.Listen,
+			Port:         body.Port,
+			RouteGroupID: body.RouteGroupID,
+			Username:     body.Username,
+			Password:     body.Password,
+			UUID:         body.UUID,
+			Transport:    body.Transport,
+			WSPath:       body.WSPath,
+			WSHost:       body.WSHost,
+			TLS:          body.TLS,
+			ServerName:   body.ServerName,
+			TLSCertPath:  body.TLSCertPath,
+			TLSKeyPath:   body.TLSKeyPath,
+			ObfsPassword: body.ObfsPassword,
+		}, shareHost)
+		if err != nil {
+			s.writeInboundError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, created)
+	default:
+		writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or POST")
+	}
+}
+
+func (s *Server) apiInboundItem(w http.ResponseWriter, r *http.Request) {
+	if s.inbounds == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "inbounds_unavailable", "inbound manager is not initialized")
+		return
+	}
+	rest := strings.TrimPrefix(r.URL.Path, "/api/inbounds/")
+	if rest == "" {
+		writeAPIError(w, http.StatusNotFound, "inbound_not_found", "inbound not found")
+		return
+	}
+	shareHost, ok := requestShareHost(r)
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "invalid_host", "invalid share host")
+		return
+	}
+
+	// POST /api/inbounds/{id}/toggle
+	if strings.HasSuffix(rest, "/toggle") {
+		id := strings.TrimSuffix(rest, "/toggle")
+		if id == "" || strings.Contains(id, "/") {
+			writeAPIError(w, http.StatusNotFound, "inbound_not_found", "inbound not found")
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
+			return
+		}
+		var enabled *bool
+		if r.Body != nil {
+			var body struct {
+				Enabled *bool `json:"enabled"`
+			}
+			if err := decodeJSON(w, r, &body); err != nil && !errors.Is(err, io.EOF) {
+				writeAPIError(w, http.StatusBadRequest, "invalid_json", "bad json")
+				return
+			} else if err == nil && body.Enabled != nil {
+				enabled = body.Enabled
+			}
+		}
+		updated, err := s.inbounds.Toggle(id, enabled, shareHost)
+		if err != nil {
+			s.writeInboundError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+		return
+	}
+
+	if strings.Contains(rest, "/") {
+		writeAPIError(w, http.StatusNotFound, "inbound_not_found", "inbound not found")
+		return
+	}
+	id := rest
+
+	switch r.Method {
+	case http.MethodGet:
+		item, ok := s.inbounds.Get(id, shareHost)
+		if !ok {
+			writeAPIError(w, http.StatusNotFound, "inbound_not_found", "inbound not found")
+			return
+		}
+		writeJSON(w, http.StatusOK, item)
+	case http.MethodPut:
+		var body struct {
+			Name         *string `json:"name"`
+			Protocol     *string `json:"protocol"`
+			Enabled      *bool   `json:"enabled"`
+			Listen       *string `json:"listen"`
+			Port         *int    `json:"port"`
+			RouteGroupID *string `json:"route_group_id"`
+			Username     *string `json:"username"`
+			Password     *string `json:"password"`
+			UUID         *string `json:"uuid"`
+			Transport    *string `json:"transport"`
+			WSPath       *string `json:"ws_path"`
+			WSHost       *string `json:"ws_host"`
+			TLS          *bool   `json:"tls"`
+			ServerName   *string `json:"server_name"`
+			TLSCertPath  *string `json:"tls_cert_path"`
+			TLSKeyPath   *string `json:"tls_key_path"`
+			ObfsPassword *string `json:"obfs_password"`
+		}
+		if err := decodeJSON(w, r, &body); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid_json", "bad json")
+			return
+		}
+		updated, err := s.inbounds.Patch(id, inbound.InboundPatch{
+			Name:         body.Name,
+			Protocol:     body.Protocol,
+			Enabled:      body.Enabled,
+			Listen:       body.Listen,
+			Port:         body.Port,
+			RouteGroupID: body.RouteGroupID,
+			Username:     body.Username,
+			Password:     body.Password,
+			UUID:         body.UUID,
+			Transport:    body.Transport,
+			WSPath:       body.WSPath,
+			WSHost:       body.WSHost,
+			TLS:          body.TLS,
+			ServerName:   body.ServerName,
+			TLSCertPath:  body.TLSCertPath,
+			TLSKeyPath:   body.TLSKeyPath,
+			ObfsPassword: body.ObfsPassword,
+		}, shareHost)
+		if err != nil {
+			s.writeInboundError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, updated)
+	case http.MethodDelete:
+		if err := s.inbounds.Delete(id); err != nil {
+			s.writeInboundError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	default:
+		writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET, PUT or DELETE")
+	}
+}
+
+func (s *Server) writeInboundError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, inbound.ErrInboundNotFound):
+		writeAPIError(w, http.StatusNotFound, "inbound_not_found", err.Error())
+	case errors.Is(err, inbound.ErrInboundExists):
+		writeAPIError(w, http.StatusConflict, "inbound_exists", err.Error())
+	case errors.Is(err, inbound.ErrPortConflict):
+		writeAPIError(w, http.StatusConflict, "port_conflict", err.Error())
+	case errors.Is(err, inbound.ErrRouteGroupMissing):
+		writeAPIError(w, http.StatusBadRequest, "route_group_not_found", err.Error())
+	case errors.Is(err, inbound.ErrInboundLimit):
+		writeAPIError(w, http.StatusBadRequest, "inbound_limit", err.Error())
+	case errors.Is(err, inbound.ErrInboundInvalid):
+		writeAPIError(w, http.StatusBadRequest, "inbound_invalid", err.Error())
+	default:
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", err.Error())
+	}
+}
+
+func (s *Server) apiRouteGroups(w http.ResponseWriter, r *http.Request) {
+	switch r.Method {
+	case http.MethodGet:
+		writeJSON(w, http.StatusOK, sanitizeRouteGroups(s.mgr.ListRouteGroups()))
+	case http.MethodPost:
+		var body struct {
+			ID      string `json:"id"`
+			Name    string `json:"name"`
+			Mode    string `json:"mode"`
+			Country string `json:"country"`
+			Node    string `json:"node"`
+			Enabled *bool  `json:"enabled"`
+		}
+		if err := decodeJSON(w, r, &body); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid_json", "bad json")
+			return
+		}
+		enabled := true
+		if body.Enabled != nil {
+			enabled = *body.Enabled
+		}
+		created, err := s.mgr.CreateRouteGroup(state.RouteGroup{
+			ID:      body.ID,
+			Name:    body.Name,
+			Mode:    body.Mode,
+			Country: body.Country,
+			Node:    body.Node,
+			Enabled: enabled,
+		})
+		if err != nil {
+			s.writeRouteGroupError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusCreated, sanitizeRouteGroup(created))
+	default:
+		writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or POST")
+	}
+}
+
+func (s *Server) apiRouteGroupItem(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimPrefix(r.URL.Path, "/api/route-groups/")
+	if id == "" || strings.Contains(id, "/") {
+		writeAPIError(w, http.StatusNotFound, "route_group_not_found", "route group not found")
+		return
+	}
+	switch r.Method {
+	case http.MethodGet:
+		group, ok := s.mgr.GetRouteGroup(id)
+		if !ok {
+			writeAPIError(w, http.StatusNotFound, "route_group_not_found", "route group not found")
+			return
+		}
+		writeJSON(w, http.StatusOK, sanitizeRouteGroup(group))
+	case http.MethodPut:
+		var body struct {
+			Name    *string `json:"name"`
+			Mode    *string `json:"mode"`
+			Country *string `json:"country"`
+			Node    *string `json:"node"`
+			Enabled *bool   `json:"enabled"`
+		}
+		if err := decodeJSON(w, r, &body); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid_json", "bad json")
+			return
+		}
+		updated, err := s.mgr.PatchRouteGroup(id, manager.RouteGroupPatch{
+			Name:    body.Name,
+			Mode:    body.Mode,
+			Country: body.Country,
+			Node:    body.Node,
+			Enabled: body.Enabled,
+		})
+		if err != nil {
+			s.writeRouteGroupError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, sanitizeRouteGroup(updated))
+	case http.MethodDelete:
+		if err := s.mgr.DeleteRouteGroup(id); err != nil {
+			s.writeRouteGroupError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	default:
+		writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET, PUT or DELETE")
+	}
+}
+
+func (s *Server) writeRouteGroupError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, manager.ErrRouteGroupNotFound):
+		writeAPIError(w, http.StatusNotFound, "route_group_not_found", err.Error())
+	case errors.Is(err, manager.ErrRouteGroupExists):
+		writeAPIError(w, http.StatusConflict, "route_group_exists", err.Error())
+	case errors.Is(err, manager.ErrRouteGroupInUse):
+		writeAPIError(w, http.StatusConflict, "route_group_in_use", err.Error())
+	case errors.Is(err, manager.ErrCannotDeleteDefaultGroup):
+		writeAPIError(w, http.StatusBadRequest, "route_group_protected", err.Error())
+	case errors.Is(err, manager.ErrRouteGroupLimit):
+		writeAPIError(w, http.StatusBadRequest, "route_group_limit", err.Error())
+	case errors.Is(err, manager.ErrRouteGroupInvalid):
+		writeAPIError(w, http.StatusBadRequest, "route_group_invalid", err.Error())
+	default:
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", err.Error())
+	}
 }
 
 func (s *Server) apiRoute(w http.ResponseWriter, r *http.Request) {
@@ -540,11 +886,13 @@ func (s *Server) apiVPNGateSources(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := decodeJSONLimit(w, r, &body, maxSourceRequestBytes); err != nil {
 			code := "invalid_json"
+			msg := "bad json"
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				code = "sources_too_large"
+				msg = "sources payload too large"
 			}
-			writeAPIError(w, http.StatusBadRequest, code, "bad json")
+			writeAPIError(w, http.StatusBadRequest, code, msg)
 			return
 		}
 		if body.Text == nil {
@@ -672,11 +1020,8 @@ func (s *Server) apiLogStream(w http.ResponseWriter, r *http.Request) {
 		flusher.Flush()
 	}
 
-	// The SSE state snapshot must not leak the raw OpenVPN config.
-	snap := s.mgr.Snapshot()
-	snap.CurrentNode = sanitizeNode(snap.CurrentNode)
-	snap.TargetNode = sanitizeNode(snap.TargetNode)
-	send("state", snap)
+	// The SSE state snapshot must not leak the raw OpenVPN config or inbound credentials.
+	send("state", s.sseStatePayload())
 	for {
 		select {
 		case <-r.Context().Done():
@@ -684,10 +1029,7 @@ func (s *Server) apiLogStream(w http.ResponseWriter, r *http.Request) {
 		case entry := <-sub:
 			send("log", entry)
 		case <-ticker.C:
-			s := s.mgr.Snapshot()
-			s.CurrentNode = sanitizeNode(s.CurrentNode)
-			s.TargetNode = sanitizeNode(s.TargetNode)
-			send("state", s)
+			send("state", s.sseStatePayload())
 		}
 	}
 }
@@ -746,4 +1088,49 @@ func sanitizeNode(n *node.Node) *node.Node {
 	c := *n
 	c.ConfigText = ""
 	return &c
+}
+
+func sanitizeRouteGroup(g manager.RouteGroupSnapshot) manager.RouteGroupSnapshot {
+	g.CurrentNode = sanitizeNode(g.CurrentNode)
+	g.TargetNode = sanitizeNode(g.TargetNode)
+	return g
+}
+
+func sanitizeRouteGroups(groups []manager.RouteGroupSnapshot) []manager.RouteGroupSnapshot {
+	out := make([]manager.RouteGroupSnapshot, 0, len(groups))
+	for _, g := range groups {
+		out = append(out, sanitizeRouteGroup(g))
+	}
+	return out
+}
+
+func sanitizeSnapshot(snap manager.Snapshot) manager.Snapshot {
+	snap.CurrentNode = sanitizeNode(snap.CurrentNode)
+	snap.TargetNode = sanitizeNode(snap.TargetNode)
+	snap.RouteGroups = sanitizeRouteGroups(snap.RouteGroups)
+	return snap
+}
+
+type sseState struct {
+	manager.Snapshot
+	ProxyPort   int    `json:"proxy_port,omitempty"`
+	UIPort      int    `json:"ui_port,omitempty"`
+	NetworkMode string `json:"network_mode,omitempty"`
+	// Pointer preserves an explicit empty array ("inbounds": []) when the last
+	// inbound is deleted while keeping the field omitted when inbounds is unset.
+	Inbounds *[]inbound.Summary `json:"inbounds,omitempty"`
+}
+
+func (s *Server) sseStatePayload() sseState {
+	out := sseState{
+		Snapshot:    sanitizeSnapshot(s.mgr.Snapshot()),
+		ProxyPort:   s.cfg.LocalProxyPort,
+		UIPort:      s.cfg.UIPort,
+		NetworkMode: s.cfg.NetworkMode,
+	}
+	if s.inbounds != nil {
+		sums := s.inbounds.Summaries()
+		out.Inbounds = &sums
+	}
+	return out
 }

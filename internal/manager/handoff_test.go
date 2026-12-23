@@ -33,12 +33,12 @@ func TestSnapshotIncludesTargetNode(t *testing.T) {
 	m := testManager(t, "auto", "", "")
 	cur := &node.Node{HostName: "vpn-a", IP: "203.0.113.10", ConfigText: "SECRET-A"}
 	tgt := &node.Node{HostName: "vpn-b", IP: "203.0.113.20", ConfigText: "SECRET-B"}
-	m.mu.Lock()
-	m.current = cur
-	m.target = tgt
-	m.state = StateConnecting
-	m.stateDetail = tgt.HostName
-	m.mu.Unlock()
+	m.defaultSlot.mu.Lock()
+	m.defaultSlot.current = cur
+	m.defaultSlot.target = tgt
+	m.defaultSlot.state = StateConnecting
+	m.defaultSlot.stateDetail = tgt.HostName
+	m.defaultSlot.mu.Unlock()
 
 	snap := m.Snapshot()
 	if snap.State != string(StateConnecting) {

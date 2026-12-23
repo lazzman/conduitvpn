@@ -2,6 +2,7 @@ package tunnel
 
 import (
 	"context"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -40,6 +41,14 @@ func TestClassifyTunFail(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("tun fail event not emitted")
+	}
+
+	// WaitHandshakeContext must return a typed ErrTunUnavailable error on EventTunFail.
+	tun2 := New()
+	go tun2.classify("ERROR: Cannot open TUN/TAP dev /dev/net/tun: No such file or directory")
+	err := tun2.WaitHandshakeContext(context.Background(), time.Second)
+	if !errors.Is(err, ErrTunUnavailable) {
+		t.Fatalf("WaitHandshakeContext err = %v, want errors.Is(_, ErrTunUnavailable)", err)
 	}
 }
 

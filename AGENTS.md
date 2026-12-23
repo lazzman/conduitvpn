@@ -33,30 +33,30 @@ NETWORK_MODE=host ./conduitvpn --data-dir /var/lib/conduitvpn
 ## 架构要点
 
 ### 双网络模式
-- `container`（方案 B）：openvpn 接受 `redirect-gateway`，容器默认路由走 tun0；入站回包由 **netfix** 修复。
-- `host`（方案 A）：openvpn 使用 `--route-nopull`；仅代理 TCP、DNS 和探测 socket 通过 tun，宿主机默认路由不变，hy2 不支持。
+- `container`：所有路由组隧道均使用 `--route-nopull` 与每组独立策略路由（Linux `SO_MARK` + `ip rule` + 独立路由表 + `unreachable` fail-closed 兜底），容器默认路由不被劫持；保留 **netfix** 修复入站回包。
+- `host`：所有路由组隧道使用 `--route-nopull`；Linux 使用每组 `SO_MARK` 策略路由，macOS 使用 `IP_BOUND_IF` + `-ifscope` 接口路由，宿主机默认路由不变。
 
 ### 监督状态机
-单协程独占隧道生命周期：
+每个可复用路由组（最多 16 个）拥有独立 `tunnelSlot` 协程独占其隧道生命周期：
 `IDLE → FETCHING → CONNECTING → CONNECTED → PROBING → STABLE`，
 节点失效/探测连败 → 拉黑 → 漂移至下一个。
 
 ### 模块布局
 
-- `cmd/conduitvpn/` — 入口，装配 netfix + hy2 + proxy + webui + manager
+- `cmd/conduitvpn/` — 入口，装配 netfix + inbound + webui + manager
 - `internal/vpngate/` — VPNGate API 拉取（支持上游代理）+ CSV 解析 + base64 解码
 - `internal/upstream/` — sing-box 上游：vmess/vless/trojan/ss/hy2 URI + 订阅解析
-- `internal/hy2/` — hysteria2 入站网关（自签证书 + 进程管理）
+- `internal/inbound/` — 动态多协议入站管理（HTTP+SOCKS5 / VLESS / VMess / hysteria2、自签证书、sing-box 引擎、分享 URI）
 - `internal/benchmark/` — 并发测速池
 - `internal/tunnel/` — openvpn 子进程管理（握手解析/优雅停止/进程回收）
 - `internal/health/` — HTTPS 探测（硬编码 IP，零 DNS 依赖）
-- `internal/manager/` — 监督状态机 + 路由模式筛选 + 实时延迟测量
+- `internal/manager/` — 多路由组监督状态机（`slot.go`）+ 路由模式筛选 + 实时延迟测量
 - `internal/proxy/` — 单端口双协议（HTTP+SOCKS5）+ 隧道内 DNS
-- `internal/egress/` — 宿主机方案 A 的 socket mark/接口绑定与路由清理
-- `internal/netfix/` — 方案 B 回包路由修复（TCP/UDP connmark）
-- `internal/state/` — JSON 原子持久化（节点/黑名单/路由/UI secret）
+- `internal/egress/` — 隔离路由策略分配器、Linux `SO_MARK`/fail-closed 规则与 macOS `IP_BOUND_IF`/`-ifscope` 路由
+- `internal/netfix/` — 容器入站回包路由修复（TCP/UDP connmark）
+- `internal/state/` — JSON 原子持久化（节点/黑名单/路由组/入站/UI secret）
 - `internal/logx/` — 分级 JSON 日志 + 环形缓冲 + SSE 订阅
-- `internal/webui/` — REST + SSE + 安全后缀 + embed 静态资源
+- `internal/webui/` — REST + SSE + 安全后缀 + embed 静态资源（含零依赖离线 SVG 二维码 `qr.js`）
 
 ## 关键约定
 

@@ -1,6 +1,7 @@
-// Package manager is the supervisor: it owns the tunnel lifecycle
-// (fetch → connect → probe → drift) as a single blocking loop and enables
-// host-mode egress only after OpenVPN has established its device.
+// Package manager is the supervisor: it owns the shared VPNGate node pool
+// (fetch, benchmark, IP purity, blacklist) and supervises one independent
+// tunnelSlot per reusable RouteGroup so multiple proxy ports can share a
+// route group or each route through a different VPN tunnel concurrently.
 package manager
 
 import (
@@ -8,7 +9,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -39,28 +39,27 @@ const (
 )
 
 type Manager struct {
-	cfg    config.Config
-	store  *state.Store
-	prober *health.Prober
-	egress *egress.Controller
-	tun    *tunnel.Tunnel
+	cfg   config.Config
+	store *state.Store
 
-	state             State
-	stateDetail       string
-	current           *node.Node
-	target            *node.Node
+	// Route groups and their isolated tunnel slots.
+	egressAlloc     *egress.Allocator
+	slotsMu         sync.RWMutex
+	slots           map[string]*tunnelSlot
+	slotOrder       []string
+	defaultSlot     *tunnelSlot
+	running         bool
+	shuttingDown    bool
+	failClosedArmed bool
+	groupInUse      func(id string) bool
+	beforeDestroy   func()
+	deleteWG        sync.WaitGroup
+
 	blacklist         map[string]state.BlacklistEntry
 	blacklistTest     BlacklistTestStatus
 	blacklistVerifier func(context.Context, *node.Node) error
 	taskCtx           context.Context
 	mu                sync.Mutex
-
-	// Route mode (auto / country / fixed)
-	routeMode    string
-	routeCountry string
-	routeNode    string
-	modeMu       sync.Mutex
-	modeCh       chan struct{}
 
 	// Effective upstream for node fetching (sing-box or legacy)
 	fetchUpstream *config.UpstreamProxy
@@ -83,11 +82,10 @@ type Manager struct {
 	nowFunc     func() time.Time
 	refreshMu   sync.Mutex
 
-	// The latest benchmarked pool can be replaced while the current tunnel is
+	// The latest benchmarked pool can be replaced while tunnels are
 	// being monitored. Readers always receive a snapshot of the slice.
 	candidateMu   sync.RWMutex
 	candidatePool []*node.Node
-	candidateCh   chan struct{}
 
 	startedAt        time.Time
 	refreshCh        chan struct{}
@@ -96,6 +94,7 @@ type Manager struct {
 	refreshConsumed  uint64
 	demo             bool
 	demoRefresh      uint32
+	loadErr          error
 
 	purityLookup  func(context.Context, string) (purity.Record, error)
 	purityMu      sync.Mutex
@@ -105,23 +104,29 @@ type Manager struct {
 	purityQueued  []string
 }
 
-// errModeChanged aborts the current connect/monitor cycle so the loop
+// errModeChanged aborts the current connect/monitor cycle so a slot
 // re-evaluates candidates under the new route mode without blacklisting
 // the node that was just disconnected.
-var errModeChanged = errors.New("route mode changed")
+var (
+	errModeChanged = errors.New("route mode changed")
+	errLocalRetry  = errors.New("retry after local failure backoff")
+)
 
-// Snapshot is a point-in-time view for the web UI.
+// Snapshot is a point-in-time view for the web UI. Top-level fields reflect
+// the default route group for backward compatibility; RouteGroups carries all
+// configured route groups and their live tunnel status.
 type Snapshot struct {
-	State          string     `json:"state"`
-	Detail         string     `json:"detail"`
-	CurrentNode    *node.Node `json:"current_node,omitempty"`
-	TargetNode     *node.Node `json:"target_node,omitempty"`
-	BlacklistCount int        `json:"blacklist_count"`
-	UptimeSec      int64      `json:"uptime_sec"`
-	RouteMode      string     `json:"route_mode"`
-	RouteCountry   string     `json:"route_country,omitempty"`
-	RouteNode      string     `json:"route_node,omitempty"`
-	PurityPending  int        `json:"purity_pending"`
+	State          string               `json:"state"`
+	Detail         string               `json:"detail"`
+	CurrentNode    *node.Node           `json:"current_node,omitempty"`
+	TargetNode     *node.Node           `json:"target_node,omitempty"`
+	BlacklistCount int                  `json:"blacklist_count"`
+	UptimeSec      int64                `json:"uptime_sec"`
+	RouteMode      string               `json:"route_mode"`
+	RouteCountry   string               `json:"route_country,omitempty"`
+	RouteNode      string               `json:"route_node,omitempty"`
+	PurityPending  int                  `json:"purity_pending"`
+	RouteGroups    []RouteGroupSnapshot `json:"route_groups,omitempty"`
 }
 
 const (
@@ -155,23 +160,16 @@ type BlacklistTestStatus struct {
 }
 
 func New(cfg config.Config) *Manager {
-	egressCtl := egress.New(cfg.NetworkMode)
 	m := &Manager{
 		cfg:          cfg,
 		store:        state.NewStore(cfg.DataDir),
-		prober:       health.NewProber(cfg.HealthAddr, cfg.ProbeTimeout, egressCtl),
-		egress:       egressCtl,
-		state:        StateIdle,
+		egressAlloc:  egress.NewGroupAllocator(),
+		slots:        map[string]*tunnelSlot{},
 		blacklist:    map[string]state.BlacklistEntry{},
 		sourceStatus: VPNGateSourceStatus{Mirrors: []string{}, Attempts: []VPNGateSourceAttempt{}},
 		taskCtx:      context.Background(),
 		startedAt:    time.Now(),
 		refreshCh:    make(chan struct{}, 1),
-		candidateCh:  make(chan struct{}, 1),
-		modeCh:       make(chan struct{}, 1),
-		routeMode:    cfg.RouteMode,
-		routeCountry: cfg.RouteCountry,
-		routeNode:    cfg.RouteNode,
 		purityLookup: purity.NewClient(12 * time.Second).Lookup,
 	}
 	m.mirrorValidator = vpngate.ValidateMirrorOrigin
@@ -181,18 +179,609 @@ func New(cfg config.Config) *Manager {
 	m.nowFunc = time.Now
 	m.loadVPNGateSources()
 	m.blacklistVerifier = m.verifyBlacklistedNode
-	// Persisted route config (set via the web UI) wins over env defaults.
-	if r, err := m.store.LoadRoute(); err == nil && r.Mode != "" {
-		m.routeMode, m.routeCountry, m.routeNode = r.Mode, r.Country, r.Node
-		logx.Info("route config loaded", "mode", r.Mode, "country", r.Country, "node", r.Node)
-	}
+	m.loadRouteGroups()
 	m.loadBlacklist()
 	return m
 }
 
-// Egress exposes the supervisor-owned application egress policy to the
-// proxy server. Its readiness tracks the tunnel lifecycle.
-func (m *Manager) Egress() *egress.Controller { return m.egress }
+func (m *Manager) useIsolatedEgress() bool {
+	return m.cfg.NetworkMode == "container" || m.cfg.NetworkMode == "host"
+}
+
+func (m *Manager) allocateSlotEgress() (egress.Policy, *egress.Controller, error) {
+	if !m.useIsolatedEgress() {
+		return egress.Policy{}, egress.New(m.cfg.NetworkMode), nil
+	}
+	policy, err := m.egressAlloc.Allocate()
+	if err != nil {
+		return egress.Policy{}, nil, err
+	}
+	return policy, egress.NewIsolated(policy), nil
+}
+
+func (m *Manager) releaseSlotPolicy(p egress.Policy) {
+	if p.Valid() {
+		m.egressAlloc.Release(p)
+	}
+}
+
+func (m *Manager) migrateLegacyRouteGroup() []state.RouteGroup {
+	mode, country, nodeName := m.cfg.RouteMode, m.cfg.RouteCountry, m.cfg.RouteNode
+	if r, rerr := m.store.LoadRoute(); rerr == nil && r.Mode != "" {
+		mode, country, nodeName = r.Mode, r.Country, r.Node
+		logx.Info("route config loaded", "mode", r.Mode, "country", r.Country, "node", r.Node)
+	}
+	if strings.TrimSpace(mode) == "" {
+		mode = "auto"
+	}
+	return []state.RouteGroup{{
+		ID:      state.DefaultRouteGroupID,
+		Name:    "Default",
+		Mode:    mode,
+		Country: country,
+		Node:    nodeName,
+		Enabled: true,
+	}}
+}
+
+// LoadErr returns any fatal persistence error encountered when loading
+// route_groups.json (for example, corrupt JSON or unreadable file). Callers
+// should abort startup rather than silently replacing saved routing policies.
+func (m *Manager) LoadErr() error {
+	return m.loadErr
+}
+
+func (m *Manager) loadRouteGroups() {
+	groups, err := m.store.LoadRouteGroups()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			// First boot without route_groups.json: migrate from legacy route.json or env.
+			groups = m.migrateLegacyRouteGroup()
+		} else {
+			m.loadErr = fmt.Errorf("load persisted route groups: %w", err)
+			logx.Error("failed to load persisted route groups; refusing to fall back to legacy defaults", "err", err)
+			// Install a disabled in-memory default placeholder so callers inspecting
+			// Manager before checking LoadErr cannot panic on nil defaultSlot.
+			policy, ctl, _ := m.allocateSlotEgress()
+			placeholder := newTunnelSlot(m, state.RouteGroup{
+				ID:      state.DefaultRouteGroupID,
+				Name:    "Default",
+				Mode:    "auto",
+				Enabled: false,
+			}, policy, ctl)
+			m.slots[state.DefaultRouteGroupID] = placeholder
+			m.slotOrder = []string{state.DefaultRouteGroupID}
+			m.defaultSlot = placeholder
+			return
+		}
+	} else if len(groups) == 0 {
+		m.loadErr = errors.New("load persisted route groups: route_groups.json is empty (at least the default group is required)")
+		logx.Error("persisted route_groups.json is empty; refusing to overwrite with legacy defaults")
+		policy, ctl, _ := m.allocateSlotEgress()
+		placeholder := newTunnelSlot(m, state.RouteGroup{
+			ID:      state.DefaultRouteGroupID,
+			Name:    "Default",
+			Mode:    "auto",
+			Enabled: false,
+		}, policy, ctl)
+		m.slots[state.DefaultRouteGroupID] = placeholder
+		m.slotOrder = []string{state.DefaultRouteGroupID}
+		m.defaultSlot = placeholder
+		return
+	}
+
+	seen := map[string]bool{}
+	normalized := make([]state.RouteGroup, 0, len(groups)+1)
+	hasDefault := false
+	for _, raw := range groups {
+		rg, verr := normalizeAndValidateRouteGroup(raw, false)
+		if verr != nil {
+			// Fall back to safe auto mode for a corrupted default entry so startup
+			// never fails silently with a missing default slot.
+			if strings.EqualFold(strings.TrimSpace(raw.ID), state.DefaultRouteGroupID) {
+				rg = state.RouteGroup{
+					ID:      state.DefaultRouteGroupID,
+					Name:    "Default",
+					Mode:    "auto",
+					Enabled: raw.Enabled,
+				}
+			} else {
+				logx.Warn("skipping invalid persisted route group", "id", raw.ID, "err", verr)
+				continue
+			}
+		}
+		if seen[rg.ID] {
+			continue
+		}
+		seen[rg.ID] = true
+		if rg.ID == state.DefaultRouteGroupID {
+			hasDefault = true
+			normalized = append([]state.RouteGroup{rg}, normalized...)
+		} else {
+			normalized = append(normalized, rg)
+		}
+	}
+	if !hasDefault {
+		mode := m.cfg.RouteMode
+		if strings.TrimSpace(mode) == "" {
+			mode = "auto"
+		}
+		def := state.RouteGroup{
+			ID:      state.DefaultRouteGroupID,
+			Name:    "Default",
+			Mode:    mode,
+			Country: m.cfg.RouteCountry,
+			Node:    m.cfg.RouteNode,
+			Enabled: true,
+		}
+		if v, verr := normalizeAndValidateRouteGroup(def, false); verr == nil {
+			def = v
+		} else {
+			def = state.RouteGroup{ID: state.DefaultRouteGroupID, Name: "Default", Mode: "auto", Enabled: true}
+		}
+		normalized = append([]state.RouteGroup{def}, normalized...)
+	}
+
+	m.slotsMu.Lock()
+	defer m.slotsMu.Unlock()
+	for _, rg := range normalized {
+		if len(m.slotOrder) >= MaxRouteGroups {
+			logx.Warn("ignoring persisted route group beyond limit", "id", rg.ID, "limit", MaxRouteGroups)
+			break
+		}
+		policy, ctl, aerr := m.allocateSlotEgress()
+		if aerr != nil {
+			logx.Warn("failed to allocate egress policy for route group", "id", rg.ID, "err", aerr)
+			continue
+		}
+		slot := newTunnelSlot(m, rg, policy, ctl)
+		m.slots[rg.ID] = slot
+		m.slotOrder = append(m.slotOrder, rg.ID)
+		if rg.ID == state.DefaultRouteGroupID {
+			m.defaultSlot = slot
+		}
+	}
+}
+
+// SetGroupInUseFunc registers an optional predicate invoked before deleting a
+// route group (used by the multi-port inbound registry in Phase 2).
+func (m *Manager) SetGroupInUseFunc(fn func(id string) bool) {
+	m.slotsMu.Lock()
+	m.groupInUse = fn
+	m.slotsMu.Unlock()
+}
+
+// Egress exposes the default route group's egress controller for backward
+// compatibility with single-port callers.
+func (m *Manager) Egress() *egress.Controller {
+	return m.defaultSlot.egress
+}
+
+// EgressForGroup returns the dedicated egress controller for the given route
+// group ID so any inbound listener can bind to any reusable route group.
+func (m *Manager) EgressForGroup(id string) (*egress.Controller, error) {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if id == "" {
+		id = state.DefaultRouteGroupID
+	}
+	m.slotsMu.RLock()
+	slot, ok := m.slots[id]
+	m.slotsMu.RUnlock()
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", ErrRouteGroupNotFound, id)
+	}
+	return slot.egress, nil
+}
+
+// ListRouteGroups returns ordered snapshots of all configured route groups.
+func (m *Manager) ListRouteGroups() []RouteGroupSnapshot {
+	m.slotsMu.RLock()
+	slots := make([]*tunnelSlot, 0, len(m.slotOrder))
+	for _, id := range m.slotOrder {
+		if s, ok := m.slots[id]; ok {
+			slots = append(slots, s)
+		}
+	}
+	m.slotsMu.RUnlock()
+
+	out := make([]RouteGroupSnapshot, 0, len(slots))
+	for _, s := range slots {
+		out = append(out, s.snapshot())
+	}
+	return out
+}
+
+// GetRouteGroup returns the snapshot of a single route group by ID.
+func (m *Manager) GetRouteGroup(id string) (RouteGroupSnapshot, bool) {
+	id = strings.ToLower(strings.TrimSpace(id))
+	m.slotsMu.RLock()
+	slot, ok := m.slots[id]
+	m.slotsMu.RUnlock()
+	if !ok {
+		return RouteGroupSnapshot{}, false
+	}
+	return slot.snapshot(), true
+}
+
+// SetBeforeDestroyFunc registers a hook invoked during Manager.Run shutdown
+// BEFORE tunnel slots and kernel fail-closed policy rules are destroyed (used
+// to stop Web UI and proxy inbounds first so external marked sockets never
+// outlive their fail-closed rules).
+func (m *Manager) SetBeforeDestroyFunc(fn func()) {
+	m.slotsMu.Lock()
+	m.beforeDestroy = fn
+	m.slotsMu.Unlock()
+}
+
+// ArmFailClosed installs kernel-level fail-closed policy rules for all
+// currently loaded route group slots before external listeners (sing-box)
+// start accepting traffic. It is serialized with route-group mutations,
+// idempotent once armed, and rolls back previously armed slots if any fails.
+func (m *Manager) ArmFailClosed() error {
+	if m.loadErr != nil {
+		return m.loadErr
+	}
+	if m.demo || !m.useIsolatedEgress() {
+		return nil
+	}
+	m.slotsMu.Lock()
+	defer m.slotsMu.Unlock()
+	if m.failClosedArmed {
+		return nil
+	}
+	if m.shuttingDown {
+		return ErrManagerShuttingDown
+	}
+	armed := make([]*tunnelSlot, 0, len(m.slotOrder))
+	for _, id := range m.slotOrder {
+		slot, ok := m.slots[id]
+		if !ok {
+			continue
+		}
+		if err := slot.egress.ArmFailClosed(); err != nil {
+			for _, prev := range armed {
+				prev.egress.Destroy()
+			}
+			return fmt.Errorf("arm fail-closed policy for group %q: %w", slot.id, err)
+		}
+		armed = append(armed, slot)
+	}
+	m.failClosedArmed = true
+	return nil
+}
+
+// DestroyPolicies runs the beforeDestroy hook (stopping Web UI and proxy
+// inbounds first) and tears down every route group slot and its kernel routing
+// policies. Safe to call multiple times, including on startup failure paths.
+func (m *Manager) DestroyPolicies() {
+	m.slotsMu.Lock()
+	m.running = false
+	m.shuttingDown = true
+	m.failClosedArmed = false
+	beforeDestroy := m.beforeDestroy
+	activeSlots := make([]*tunnelSlot, 0, len(m.slotOrder))
+	for _, id := range m.slotOrder {
+		if s, ok := m.slots[id]; ok {
+			activeSlots = append(activeSlots, s)
+		}
+	}
+	m.slotsMu.Unlock()
+
+	if beforeDestroy != nil {
+		beforeDestroy()
+	}
+
+	var wg sync.WaitGroup
+	for _, slot := range activeSlots {
+		wg.Add(1)
+		go func(s *tunnelSlot) {
+			defer wg.Done()
+			s.destroy()
+		}(slot)
+	}
+	wg.Wait()
+	m.deleteWG.Wait()
+}
+
+// RouteGroupPatch holds optional fields for atomic partial updates to a route group.
+type RouteGroupPatch struct {
+	Name    *string
+	Mode    *string
+	Country *string
+	Node    *string
+	Enabled *bool
+}
+
+// CreateRouteGroup creates, persists, and (if enabled and running) immediately
+// starts a new reusable route group backed by its own tunnel slot.
+func (m *Manager) CreateRouteGroup(raw state.RouteGroup) (RouteGroupSnapshot, error) {
+	rg, err := normalizeAndValidateRouteGroup(raw, true)
+	if err != nil {
+		return RouteGroupSnapshot{}, err
+	}
+
+	m.slotsMu.Lock()
+	if m.shuttingDown {
+		m.slotsMu.Unlock()
+		return RouteGroupSnapshot{}, ErrManagerShuttingDown
+	}
+	if len(m.slotOrder) >= MaxRouteGroups {
+		m.slotsMu.Unlock()
+		return RouteGroupSnapshot{}, fmt.Errorf("%w (max %d)", ErrRouteGroupLimit, MaxRouteGroups)
+	}
+	if rg.ID == "" {
+		rg.ID = generateUniqueRouteGroupID(rg.Name, func(id string) bool {
+			_, exists := m.slots[id]
+			return exists
+		})
+		if rg.Name == "" {
+			rg.Name = rg.ID
+		}
+	} else if _, exists := m.slots[rg.ID]; exists {
+		m.slotsMu.Unlock()
+		return RouteGroupSnapshot{}, fmt.Errorf("%w: %s", ErrRouteGroupExists, rg.ID)
+	}
+	policy, ctl, err := m.allocateSlotEgress()
+	if err != nil {
+		m.slotsMu.Unlock()
+		return RouteGroupSnapshot{}, err
+	}
+	requireFailClosed := !m.demo && m.useIsolatedEgress() && m.failClosedArmed
+	if requireFailClosed {
+		if err := ctl.ArmFailClosed(); err != nil {
+			m.releaseSlotPolicy(policy)
+			m.slotsMu.Unlock()
+			return RouteGroupSnapshot{}, fmt.Errorf("arm fail-closed policy for group %q: %w", rg.ID, err)
+		}
+	}
+	slot := newTunnelSlot(m, rg, policy, ctl)
+	m.slots[rg.ID] = slot
+	m.slotOrder = append(m.slotOrder, rg.ID)
+	configs := m.snapshotRouteGroupConfigsLocked()
+	if err := m.store.SaveRouteGroups(configs); err != nil {
+		delete(m.slots, rg.ID)
+		m.slotOrder = m.slotOrder[:len(m.slotOrder)-1]
+		if requireFailClosed {
+			ctl.Destroy()
+		}
+		m.releaseSlotPolicy(policy)
+		m.slotsMu.Unlock()
+		return RouteGroupSnapshot{}, err
+	}
+	running := m.running
+	m.slotsMu.Unlock()
+
+	if m.demo {
+		if nodes, err := m.store.LoadNodes(); err == nil {
+			slot.updateDemoCurrent(nodes)
+		}
+	} else {
+		if running && rg.Enabled {
+			m.mu.Lock()
+			parentCtx := m.taskCtx
+			m.mu.Unlock()
+			slot.start(parentCtx)
+		}
+	}
+	logx.Info("route group created", "id", rg.ID, "name", rg.Name, "mode", rg.Mode, "country", rg.Country, "node", rg.Node, "enabled", rg.Enabled)
+	return slot.snapshot(), nil
+}
+
+// UpdateRouteGroup updates a route group's name, routing mode, or enabled
+// state. Changes take effect immediately: enabling starts its tunnel slot,
+// disabling stops and cleans up its tunnel, and mode changes trigger handoff.
+func (m *Manager) UpdateRouteGroup(id string, raw state.RouteGroup) (RouteGroupSnapshot, error) {
+	return m.PatchRouteGroup(id, RouteGroupPatch{
+		Name:    &raw.Name,
+		Mode:    &raw.Mode,
+		Country: &raw.Country,
+		Node:    &raw.Node,
+		Enabled: &raw.Enabled,
+	})
+}
+
+// PatchRouteGroup atomically merges non-nil fields into an existing route
+// group under slotsMu, eliminating read-modify-write races across concurrent API
+// updates and clearing stale fields when switching routing mode.
+func (m *Manager) PatchRouteGroup(id string, patch RouteGroupPatch) (RouteGroupSnapshot, error) {
+	id = strings.ToLower(strings.TrimSpace(id))
+
+	m.slotsMu.Lock()
+	if m.shuttingDown {
+		m.slotsMu.Unlock()
+		return RouteGroupSnapshot{}, ErrManagerShuttingDown
+	}
+	slot, ok := m.slots[id]
+	if !ok {
+		m.slotsMu.Unlock()
+		return RouteGroupSnapshot{}, fmt.Errorf("%w: %s", ErrRouteGroupNotFound, id)
+	}
+	prev := slot.config()
+	next := prev
+	if patch.Name != nil {
+		next.Name = *patch.Name
+	}
+	if patch.Mode != nil {
+		nextMode := strings.ToLower(strings.TrimSpace(*patch.Mode))
+		if nextMode != prev.Mode {
+			next.Country = ""
+			next.Node = ""
+		}
+		next.Mode = nextMode
+	}
+	if patch.Country != nil {
+		next.Country = *patch.Country
+	}
+	if patch.Node != nil {
+		next.Node = *patch.Node
+	}
+	if patch.Enabled != nil {
+		next.Enabled = *patch.Enabled
+	}
+	next.ID = id
+	rg, err := normalizeAndValidateRouteGroup(next, false)
+	if err != nil {
+		m.slotsMu.Unlock()
+		return RouteGroupSnapshot{}, err
+	}
+
+	// Persist the candidate configuration BEFORE mutating live slot fields so
+	// background connect loops never observe unpersisted changes if saving fails.
+	configs := m.snapshotRouteGroupConfigsWithOverrideLocked(id, rg)
+	if err := m.store.SaveRouteGroups(configs); err != nil {
+		m.slotsMu.Unlock()
+		return RouteGroupSnapshot{}, err
+	}
+
+	slot.mu.Lock()
+	slot.name = rg.Name
+	slot.mode = rg.Mode
+	slot.country = rg.Country
+	slot.node = rg.Node
+	slot.enabled = rg.Enabled
+	slot.mu.Unlock()
+	running := m.running
+	m.slotsMu.Unlock()
+
+	if id == state.DefaultRouteGroupID {
+		if err := m.store.SaveRoute(state.Route{Mode: rg.Mode, Country: rg.Country, Node: rg.Node}); err != nil {
+			logx.Warn("save legacy route config failed", "err", err)
+		}
+	}
+
+	if m.demo {
+		if nodes, err := m.store.LoadNodes(); err == nil {
+			slot.updateDemoCurrent(nodes)
+		}
+	} else if running {
+		m.mu.Lock()
+		parentCtx := m.taskCtx
+		m.mu.Unlock()
+		modeChanged := prev.Mode != rg.Mode || prev.Country != rg.Country || prev.Node != rg.Node
+		slot.reconcile(parentCtx, modeChanged)
+	}
+
+	logx.Info("route group updated", "id", rg.ID, "name", rg.Name, "mode", rg.Mode, "country", rg.Country, "node", rg.Node, "enabled", rg.Enabled)
+	return slot.snapshot(), nil
+}
+
+// DeleteRouteGroup removes a non-default route group, stops its tunnel,
+// destroys its kernel routing policy, and returns its policy slot to the allocator.
+func (m *Manager) DeleteRouteGroup(id string) error {
+	id = strings.ToLower(strings.TrimSpace(id))
+	if id == state.DefaultRouteGroupID {
+		return ErrCannotDeleteDefaultGroup
+	}
+
+	m.slotsMu.Lock()
+	if m.shuttingDown {
+		m.slotsMu.Unlock()
+		return ErrManagerShuttingDown
+	}
+	slot, ok := m.slots[id]
+	if !ok {
+		m.slotsMu.Unlock()
+		return fmt.Errorf("%w: %s", ErrRouteGroupNotFound, id)
+	}
+	if m.groupInUse != nil && m.groupInUse(id) {
+		m.slotsMu.Unlock()
+		return fmt.Errorf("%w: %s", ErrRouteGroupInUse, id)
+	}
+	prevOrder := append([]string(nil), m.slotOrder...)
+	slot.mu.Lock()
+	prevEnabled := slot.enabled
+	slot.enabled = false
+	slot.mu.Unlock()
+	delete(m.slots, id)
+	nextOrder := make([]string, 0, len(m.slotOrder)-1)
+	for _, cur := range m.slotOrder {
+		if cur != id {
+			nextOrder = append(nextOrder, cur)
+		}
+	}
+	m.slotOrder = nextOrder
+	configs := m.snapshotRouteGroupConfigsLocked()
+	if err := m.store.SaveRouteGroups(configs); err != nil {
+		slot.mu.Lock()
+		slot.enabled = prevEnabled
+		slot.mu.Unlock()
+		m.slots[id] = slot
+		m.slotOrder = prevOrder
+		m.slotsMu.Unlock()
+		return err
+	}
+	m.deleteWG.Add(1)
+	m.slotsMu.Unlock()
+	defer m.deleteWG.Done()
+
+	slot.destroy()
+	m.releaseSlotPolicy(slot.policy)
+	logx.Info("route group deleted", "id", id)
+	return nil
+}
+
+func (m *Manager) isRunning() bool {
+	m.slotsMu.RLock()
+	defer m.slotsMu.RUnlock()
+	return m.running
+}
+
+func (m *Manager) snapshotRouteGroupConfigsLocked() []state.RouteGroup {
+	out := make([]state.RouteGroup, 0, len(m.slotOrder))
+	for _, id := range m.slotOrder {
+		if s, ok := m.slots[id]; ok {
+			out = append(out, s.config())
+		}
+	}
+	return out
+}
+
+func (m *Manager) snapshotRouteGroupConfigsWithOverrideLocked(overrideID string, override state.RouteGroup) []state.RouteGroup {
+	out := make([]state.RouteGroup, 0, len(m.slotOrder))
+	for _, id := range m.slotOrder {
+		if id == overrideID {
+			out = append(out, override)
+			continue
+		}
+		if s, ok := m.slots[id]; ok {
+			out = append(out, s.config())
+		}
+	}
+	return out
+}
+
+func (m *Manager) allSlots() []*tunnelSlot {
+	m.slotsMu.RLock()
+	defer m.slotsMu.RUnlock()
+	out := make([]*tunnelSlot, 0, len(m.slotOrder))
+	for _, id := range m.slotOrder {
+		if s, ok := m.slots[id]; ok {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (m *Manager) broadcastCandidates() {
+	for _, s := range m.allSlots() {
+		s.notifyCandidates()
+	}
+}
+
+func (m *Manager) isProtectedNode(n *node.Node) bool {
+	if n == nil {
+		return false
+	}
+	for _, s := range m.allSlots() {
+		if !s.isEnabled() {
+			continue
+		}
+		if isSameNode(n, s.currentNode()) || s.isFixedNode(n) {
+			return true
+		}
+	}
+	return false
+}
 
 // NewDemo returns a manager backed by deterministic sample data. It never
 // starts an upstream, tunnel, benchmark, or health probe.
@@ -206,20 +795,24 @@ func NewDemo(cfg config.Config) *Manager {
 
 // Snapshot returns the current supervisor view.
 func (m *Manager) Snapshot() Snapshot {
+	def := m.defaultSlot.snapshot()
+	groups := m.ListRouteGroups()
 	m.mu.Lock()
-	s := Snapshot{
-		State:          string(m.state),
-		Detail:         m.stateDetail,
-		CurrentNode:    cloneNode(m.current),
-		TargetNode:     cloneNode(m.target),
-		BlacklistCount: len(m.blacklist),
-		UptimeSec:      int64(time.Since(m.startedAt).Seconds()),
-	}
+	blCount := len(m.blacklist)
 	m.mu.Unlock()
-	mode, country, node := m.routeConfig()
-	s.RouteMode, s.RouteCountry, s.RouteNode = mode, country, node
-	s.PurityPending = int(m.purityPending.Load())
-	return s
+	return Snapshot{
+		State:          def.State,
+		Detail:         def.Detail,
+		CurrentNode:    def.CurrentNode,
+		TargetNode:     def.TargetNode,
+		BlacklistCount: blCount,
+		UptimeSec:      int64(time.Since(m.startedAt).Seconds()),
+		RouteMode:      def.Mode,
+		RouteCountry:   def.Country,
+		RouteNode:      def.Node,
+		PurityPending:  int(m.purityPending.Load()),
+		RouteGroups:    groups,
+	}
 }
 
 // TriggerFetch asks the supervisor to refresh the node pool now.
@@ -239,23 +832,10 @@ func (m *Manager) refreshDemoNodes() {
 	}
 	m.setCandidatePool(nodes)
 	m.seedDemoPurity(nodes)
-	m.updateDemoCurrent(nodes)
-	logx.Info("demo nodes refreshed", "count", len(nodes))
-}
-
-func (m *Manager) updateDemoCurrent(nodes []*node.Node) {
-	candidates := m.selectCandidates(nodes)
-	if len(candidates) == 0 {
-		m.setState(StateDrifting, "demo route has no matching node")
-		return
+	for _, s := range m.allSlots() {
+		s.updateDemoCurrent(nodes)
 	}
-	m.mu.Lock()
-	m.current = cloneNode(candidates[0])
-	m.target = nil
-	m.state = StateConnected
-	m.stateDetail = candidates[0].HostName
-	m.mu.Unlock()
-	logx.Info("state", "state", string(StateConnected), "detail", candidates[0].HostName)
+	logx.Info("demo nodes refreshed", "count", len(nodes))
 }
 
 func demoNodes(refresh uint32) []*node.Node {
@@ -269,8 +849,13 @@ func demoNodes(refresh uint32) []*node.Node {
 	}
 }
 
-// Run is the supervisor loop. It blocks until ctx is cancelled.
+// Run supervises the shared node-refresh loop and all enabled route group
+// tunnel slots. It blocks until ctx is cancelled and tears down all tunnels
+// before returning.
 func (m *Manager) Run(ctx context.Context) error {
+	if m.loadErr != nil {
+		return m.loadErr
+	}
 	ctx = nonNilContext(ctx)
 	m.mu.Lock()
 	m.taskCtx = ctx
@@ -281,6 +866,8 @@ func (m *Manager) Run(ctx context.Context) error {
 	}
 	// Resolve the effective upstream: sing-box sources take precedence
 	// over the legacy OPENVPN_UPSTREAM_*/BO_* envs.
+	defer m.DestroyPolicies()
+
 	proxy, rt, err := upstream.Start(ctx, &m.cfg, m.cfg.DataDir)
 	if err != nil {
 		return fmt.Errorf("upstream init: %w", err)
@@ -293,58 +880,37 @@ func (m *Manager) Run(ctx context.Context) error {
 	if m.fetchUpstream != nil {
 		logx.Info("using upstream proxy for node fetch", "type", m.fetchUpstream.Type, "addr", m.fetchUpstream.Addr)
 	}
+	if err := m.ArmFailClosed(); err != nil {
+		return err
+	}
 	// The first fetch remains synchronous so startup has a candidate pool
-	// before the tunnel selection loop begins. Later refreshes are independent
-	// of the connected tunnel and run in the background.
-	nodes := m.fetchAndBench(ctx)
+	// before tunnel selection loops begin. Later refreshes run in the
+	// background and broadcast updates to all route groups.
+	_ = m.fetchAndBench(ctx)
 	if ctx.Err() != nil {
 		return nil
 	}
-	m.drainCandidateSignals()
 	go m.refreshLoop(ctx)
-	for {
-		if ctx.Err() != nil {
-			return nil
+
+	m.slotsMu.Lock()
+	m.running = true
+	m.shuttingDown = false
+	initialSlots := make([]*tunnelSlot, 0, len(m.slotOrder))
+	for _, id := range m.slotOrder {
+		if s, ok := m.slots[id]; ok {
+			initialSlots = append(initialSlots, s)
 		}
-		if len(nodes) == 0 {
-			nodes = m.candidateSnapshot()
-		}
-		if len(nodes) == 0 {
-			logx.Warn("no candidate nodes available; waiting for the next refresh")
-			m.requestRefresh()
-			if !m.wait(ctx, m.refreshInterval()) && ctx.Err() != nil {
-				return nil
-			}
-			nodes = m.candidateSnapshot()
-			continue
-		}
-		candidates := m.selectCandidates(nodes)
-		if len(candidates) == 0 {
-			mode, country, node := m.routeConfig()
-			logx.Error("no candidates for current route mode", "mode", mode, "country", country, "node", node)
-			if !m.wait(ctx, m.refreshInterval()) && ctx.Err() != nil {
-				return nil
-			}
-			nodes = m.candidateSnapshot()
-			continue
-		}
-		err := m.connectLoop(ctx, candidates)
-		if ctx.Err() != nil {
-			return nil
-		}
-		if errors.Is(err, errModeChanged) {
-			logx.Info("route mode changed; re-evaluating candidates")
-			nodes = m.candidateSnapshot()
-			continue
-		}
-		m.setState(StateDrifting, "all candidates exhausted")
-		logx.Error("connect loop exhausted candidates", "err", err)
-		m.requestRefresh()
-		if !m.wait(ctx, m.refreshInterval()) && ctx.Err() != nil {
-			return nil
-		}
-		nodes = m.candidateSnapshot()
 	}
+	m.slotsMu.Unlock()
+
+	for _, slot := range initialSlots {
+		if slot.isEnabled() {
+			slot.start(ctx)
+		}
+	}
+
+	<-ctx.Done()
+	return nil
 }
 
 func (m *Manager) refreshInterval() time.Duration {
@@ -354,118 +920,11 @@ func (m *Manager) refreshInterval() time.Duration {
 	return 1260 * time.Second
 }
 
-func (m *Manager) drainCandidateSignals() {
-	for {
-		select {
-		case <-m.candidateCh:
-		default:
-			return
-		}
-	}
-}
-
 // fetchAndBench refreshes the candidate pool. On network failure it falls
 // back to the last persisted node list so a transient outage does not
 // kill the daemon.
 func (m *Manager) fetchAndBench(ctx context.Context) []*node.Node {
 	return m.refreshNodes(ctx, true)
-}
-
-// connectLoop tries nodes best-first until one connects and stays
-// healthy; each failure blacklists the node and moves to the next.
-// The fixed-mode node is never blacklisted (it is the user's explicit
-// lock choice). A live tunnel is kept up while the next node is prepared.
-func (m *Manager) connectLoop(ctx context.Context, nodes []*node.Node) error {
-	keepOnExhaust := m.liveTunnel()
-	attempted := make(map[string]bool)
-	for {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		var n *node.Node
-		for _, candidate := range nodes {
-			if candidate != nil && !attempted[candidateKey(candidate)] {
-				n = candidate
-				break
-			}
-		}
-		if n == nil {
-			if keepOnExhaust && m.liveTunnel() {
-				cur := m.currentNode()
-				if cur == nil {
-					m.stopTunnel()
-					return errors.New("all candidates exhausted")
-				}
-				logx.Warn("all candidates failed; keeping current tunnel", "host", cur.HostName)
-				err := m.monitor(ctx, cur)
-				if ctx.Err() != nil {
-					m.stopTunnel()
-					return ctx.Err()
-				}
-				if errors.Is(err, errModeChanged) {
-					next, ok := m.cachedCandidates()
-					if !ok {
-						return errModeChanged
-					}
-					nodes = next
-					keepOnExhaust = true
-					attempted = make(map[string]bool)
-					logx.Info("route mode changed; re-evaluating candidates")
-					continue
-				}
-				logx.Warn("node degraded, drifting", "host", cur.HostName, "err", err)
-				m.markBlacklisted(cur, err.Error())
-				m.stopTunnel()
-				return err
-			}
-			if m.liveTunnel() {
-				m.stopTunnel()
-			}
-			return errors.New("all candidates exhausted")
-		}
-		attempted[candidateKey(n)] = true
-		if m.isBlacklisted(n) && !m.isFixedNode(n) {
-			continue
-		}
-		if err := m.connectAndVerify(ctx, n); err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			logx.Warn("node failed", "host", n.HostName, "err", err)
-			m.markBlacklisted(n, err.Error())
-			if latest := m.candidateSnapshot(); len(latest) > 0 {
-				nodes = m.selectCandidates(latest)
-			}
-			continue
-		}
-		err := m.monitor(ctx, n)
-		if ctx.Err() != nil {
-			m.stopTunnel()
-			return ctx.Err()
-		}
-		if errors.Is(err, errModeChanged) {
-			next, ok := m.cachedCandidates()
-			if !ok {
-				return errModeChanged
-			}
-			nodes = next
-			keepOnExhaust = true
-			attempted = make(map[string]bool)
-			logx.Info("route mode changed; re-evaluating candidates")
-			continue
-		}
-		logx.Warn("node degraded, drifting", "host", n.HostName, "err", err)
-		m.markBlacklisted(n, err.Error())
-		if latest := m.candidateSnapshot(); len(latest) > 0 {
-			nodes = m.selectCandidates(latest)
-		}
-		if !m.liveTunnel() {
-			m.stopTunnel()
-			keepOnExhaust = false
-		} else {
-			keepOnExhaust = true
-		}
-	}
 }
 
 func candidateKey(n *node.Node) string {
@@ -476,118 +935,6 @@ func candidateKey(n *node.Node) string {
 		return "host:" + n.HostName
 	}
 	return fmt.Sprintf("node:%s:%d:%s", n.IP, n.RemotePort, n.RemoteProto)
-}
-
-func (m *Manager) stopTunnel() {
-	m.egress.Clear()
-	if m.tun != nil {
-		_ = m.tun.Stop()
-		m.tun = nil
-	}
-}
-
-// monitor runs the liveness loop while connected: HTTPS probe every
-// interval; N consecutive failures or an unexpected openvpn exit drift.
-// A separate ticker measures the current node's live TCP latency for
-// the dashboard chart.
-func (m *Manager) monitor(ctx context.Context, n *node.Node) error {
-	m.setState(StateConnected, n.HostName)
-	fails := 0
-	var lastAliveMark time.Time
-	ticker := time.NewTicker(m.cfg.ProbeInterval)
-	defer ticker.Stop()
-	latTicker := time.NewTicker(m.cfg.LatencyInterval)
-	defer latTicker.Stop()
-
-	tunEvents := m.tun.Events()
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-m.modeCh:
-			return errModeChanged
-		case ev, ok := <-tunEvents:
-			if !ok {
-				return errors.New("tunnel event channel closed")
-			}
-			if ev.Type == tunnel.EventExit {
-				return fmt.Errorf("openvpn exited: %s", ev.Line)
-			}
-		case <-ticker.C:
-			if err := m.prober.Check(ctx); err != nil {
-				fails++
-				logx.Warn("probe failed", "host", n.HostName, "fails", fails, "err", err)
-				if fails >= m.cfg.HealthMaxFails {
-					return errors.New("health degraded: consecutive probe failures")
-				}
-			} else {
-				if fails > 0 {
-					logx.Info("probe recovered", "host", n.HostName, "after_fails", fails)
-				}
-				fails = 0
-				now := m.now()
-				if lastAliveMark.IsZero() || now.Sub(lastAliveMark) >= time.Minute {
-					m.markNodeAlive(n)
-					lastAliveMark = now
-				}
-			}
-		case <-latTicker.C:
-			m.measureLiveLatency(ctx, n)
-		}
-	}
-}
-
-// measureLiveLatency measures TCP connect time to the node's remote
-// endpoint through the tunnel and updates the dashboard value.
-func (m *Manager) measureLiveLatency(ctx context.Context, n *node.Node) {
-	start := time.Now()
-	conn, err := m.egress.DialContext(ctx, "tcp", n.RemoteAddr(), 3*time.Second, 0)
-	if err != nil {
-		return // node's port may be UDP-only; keep the last value
-	}
-	_ = conn.Close()
-	ms := int(time.Since(start).Milliseconds())
-	if ms < 1 {
-		ms = 1
-	}
-	m.mu.Lock()
-	if m.current != nil && m.current.HostName == n.HostName {
-		c := cloneNode(m.current)
-		c.LatencyMS = ms
-		m.current = c
-	}
-	m.mu.Unlock()
-	logx.Debug("live latency", "host", n.HostName, "ms", ms)
-}
-
-// --- helpers ---
-
-func (m *Manager) prepareFiles(n *node.Node) (string, string, error) {
-	safeConfig, err := vpngate.ValidateOpenVPNProfile(n.ConfigText, n.IP)
-	if err != nil {
-		return "", "", fmt.Errorf("unsafe OpenVPN profile: %w", err)
-	}
-	cfgDir := filepath.Join(m.cfg.DataDir, "configs")
-	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
-		return "", "", err
-	}
-	if err := os.Chmod(cfgDir, 0o700); err != nil {
-		return "", "", err
-	}
-	name := sanitizeName(n.HostName)
-	if name == "" {
-		name = sanitizeName(n.IP)
-	}
-	cfgPath := filepath.Join(cfgDir, name+".ovpn")
-	if err := os.WriteFile(cfgPath, []byte(safeConfig), 0o600); err != nil {
-		return "", "", err
-	}
-	authPath := filepath.Join(m.cfg.DataDir, "openvpn.auth")
-	auth := fmt.Sprintf("%s\n%s\n", m.cfg.OpenVPNAuthUser, m.cfg.OpenVPNAuthPass)
-	if err := os.WriteFile(authPath, []byte(auth), 0o600); err != nil {
-		return "", "", err
-	}
-	return cfgPath, authPath, nil
 }
 
 // StartBlacklistTest launches one serial validation job. The job uses a
@@ -853,128 +1200,33 @@ func (m *Manager) markBlacklisted(n *node.Node, reason string) {
 }
 
 func (m *Manager) setState(s State, detail string) {
-	m.mu.Lock()
-	m.state = s
-	m.stateDetail = detail
-	m.mu.Unlock()
-	logx.Info("state", "state", string(s), "detail", detail)
+	m.defaultSlot.setState(s, detail)
 }
 
-// --- route mode ---
+// --- default route mode compatibility wrappers ---
 
-// selectCandidates narrows the benchmarked pool per the active mode:
-// auto keeps everything, country filters by CountryShort, fixed locks to
-// one node by hostname or IP.
 func (m *Manager) selectCandidates(nodes []*node.Node) []*node.Node {
-	mode, country, fixed := m.routeConfig()
-	switch mode {
-	case "country":
-		wanted := map[string]bool{}
-		for _, c := range strings.Split(country, ",") {
-			c = strings.ToUpper(strings.TrimSpace(c))
-			if c != "" {
-				wanted[c] = true
-			}
-		}
-		var out []*node.Node
-		for _, n := range nodes {
-			if n != nil && wanted[strings.ToUpper(n.CountryShort)] {
-				out = append(out, n)
-			}
-		}
-		return m.preferNonHosting(out)
-	case "fixed":
-		for _, n := range nodes {
-			if n != nil && (n.HostName == fixed || n.IP == fixed) {
-				return []*node.Node{n}
-			}
-		}
-		return nil
-	default:
-		out := make([]*node.Node, 0, len(nodes))
-		for _, n := range nodes {
-			if n != nil {
-				out = append(out, n)
-			}
-		}
-		return m.preferNonHosting(out)
-	}
+	return m.defaultSlot.selectCandidates(nodes)
 }
 
-// isFixedNode reports whether n is the locked fixed-mode node.
 func (m *Manager) isFixedNode(n *node.Node) bool {
-	_, _, fixed := m.routeConfig()
-	return fixed != "" && (n.HostName == fixed || n.IP == fixed)
+	return m.defaultSlot.isFixedNode(n)
 }
 
-func (m *Manager) routeConfig() (string, string, string) {
-	m.modeMu.Lock()
-	defer m.modeMu.Unlock()
-	return m.routeMode, m.routeCountry, m.routeNode
-}
-
-// RouteConfig returns the active routing mode, country and node.
+// RouteConfig returns the default route group's routing mode, country and node.
 func (m *Manager) RouteConfig() (mode, country, node string) {
-	return m.routeConfig()
+	return m.defaultSlot.routeConfig()
 }
 
-// SetRouteConfig validates and applies a new routing mode, persists it
-// and wakes the supervisor so the change takes effect immediately.
+// SetRouteConfig validates and applies a new routing mode on the default route
+// group, persists it and wakes the default supervisor slot immediately.
 func (m *Manager) SetRouteConfig(mode, country, node string) error {
-	mode = strings.ToLower(strings.TrimSpace(mode))
-	country = strings.ToUpper(strings.TrimSpace(country))
-	node = strings.TrimSpace(node)
-	switch mode {
-	case "auto", "country", "fixed":
-	default:
-		return fmt.Errorf("invalid route mode %q (want auto|country|fixed)", mode)
-	}
-	if mode == "country" && country == "" {
-		return errors.New("country mode requires a country code (e.g. JP)")
-	}
-	if mode == "fixed" && node == "" {
-		return errors.New("fixed mode requires a node hostname or IP")
-	}
-
-	m.modeMu.Lock()
-	m.routeMode, m.routeCountry, m.routeNode = mode, country, node
-	m.modeMu.Unlock()
-
-	if err := m.store.SaveRoute(state.Route{Mode: mode, Country: country, Node: node}); err != nil {
-		logx.Warn("save route config failed", "err", err)
-	}
-	if m.demo {
-		nodes, err := m.store.LoadNodes()
-		if err != nil {
-			logx.Warn("load demo nodes failed", "err", err)
-		} else {
-			m.updateDemoCurrent(nodes)
-		}
-	}
-	logx.Info("route mode set", "mode", mode, "country", country, "node", node)
-
-	select {
-	case m.modeCh <- struct{}{}:
-	default:
-	}
-	return nil
-}
-
-// wait sleeps d unless the context dies or a background refresh publishes a
-// replacement candidate pool.
-func (m *Manager) wait(ctx context.Context, d time.Duration) bool {
-	ctx = nonNilContext(ctx)
-	if d < 0 {
-		d = 0
-	}
-	select {
-	case <-ctx.Done():
-		return false
-	case <-m.candidateCh:
-		return false
-	case <-time.After(d):
-		return true
-	}
+	_, err := m.PatchRouteGroup(state.DefaultRouteGroupID, RouteGroupPatch{
+		Mode:    &mode,
+		Country: &country,
+		Node:    &node,
+	})
+	return err
 }
 
 func sanitizeName(s string) string {

@@ -94,7 +94,7 @@ By default, the demo uses `admin` / `demo` and stores its isolated data in `./.c
   <img src="./docs/architecture.svg" width="100%" alt="ConduitVPN production architecture for container full-tunnel and host controlled-routing modes.">
 </p>
 
-The supervisor owns one tunnel lifecycle:
+Each reusable route group (up to 16) runs its own supervisor slot over the shared node pool:
 
 ```text
 IDLE -> FETCHING -> CONNECTING -> CONNECTED -> PROBING -> STABLE
@@ -103,18 +103,20 @@ IDLE -> FETCHING -> CONNECTING -> CONNECTED -> PROBING -> STABLE
 
 | Mode | Use case | Routing behavior | Inbound protocols |
 | --- | --- | --- | --- |
-| `NETWORK_MODE=container` | Docker production deployment | OpenVPN accepts `redirect-gateway`; `netfix` repairs inbound reply routing with connection marks. | HTTP, SOCKS5, optional hysteria2 |
-| `NETWORK_MODE=host` | Direct Linux or macOS execution | OpenVPN uses `--route-nopull`; `egress` sends only controlled sockets through the tunnel. | HTTP and SOCKS5 only |
+| `NETWORK_MODE=container` | Docker production deployment | Every tunnel slot runs OpenVPN with `--route-nopull` and isolated per-group policy routing (`SO_MARK` + `ip rule` + routing table) so multiple route groups coexist without replacing the container default route; `netfix` startup reply-routing rules are kept for container service ports. | HTTP/SOCKS5 (`mixed`), VLESS, VMess, hysteria2 (bundled `sing-box`) |
+| `NETWORK_MODE=host` | Direct Linux or macOS execution | Every tunnel slot runs OpenVPN with `--route-nopull`; `egress` routes only controlled sockets through each group's tunnel. | HTTP/SOCKS5 (`mixed`) built-in; VLESS/VMess/hysteria2 require `sing-box` in `PATH` |
 
-In both modes, the host or container default route is protected from proxy leakage while the tunnel is unavailable. Host mode never changes the system default route; Linux uses socket marks and policy routing, while macOS binds controlled sockets to the OpenVPN `utun` interface.
+In both modes, proxy egress fails closed while a group's tunnel is unavailable and never hijacks the host or container default route. Linux isolates each group with a dedicated `SO_MARK` and policy routing table (rejecting IPv6 and host loopback destinations); macOS binds controlled sockets directly to each group's OpenVPN `utun` interface and bridges `sing-box` outbounds over a TCP-only loopback SOCKS5 bridge (using TCP DNS and explicitly rejecting UDP targets over the bridge).
 
 ## Security and Compatibility
 
 - Production startup requires an explicit `NETWORK_MODE`: `container` or `host`.
-- Non-loopback proxy listeners require `LOCAL_PROXY_USER` and a password of at least 16 characters. Docker deployment always requires proxy authentication.
+- Non-loopback `mixed` (HTTP/SOCKS5) listeners require a username and a password of at least 16 characters; hysteria2 requires a password of at least 16 characters; VLESS enforces TLS. Docker deployment always requires proxy authentication.
 - The management console requires `UI_USER` and a password of at least 16 characters on its first production start. Credentials are stored as salted PBKDF2 hashes; sessions use HttpOnly, SameSite=Strict cookies.
 - The console is served below a random 24-hex-character path; `/` returns `404` in production. `GET /healthz` remains unauthenticated for health checks.
-- Host mode is supported only on Linux and macOS, requires administrator privileges to create TUN devices, and does not support hysteria2.
+- Route groups (up to 16) persist in `route_groups.json` (`0600`). Only when `route_groups.json` does not exist on first upgrade does ConduitVPN migrate from `route.json` or `ROUTE_*` env defaults; a corrupted, unreadable, or empty (`[]`) `route_groups.json` fails startup loudly without overwriting the file.
+- Dynamic proxy inbounds (up to 32) persist in `inbounds.json` (`0600`). When `inbounds.json` does not exist yet on first upgrade, ConduitVPN seeds the `default` route group in memory from `LOCAL_PROXY_*` and `HY2_*` (persisted on the next inbound change) and fails startup with guidance if a legacy env value is invalid. Once `inbounds.json` exists, a readable file (including `[]`) is authoritative and disables legacy env seeding, while a corrupted or unreadable `inbounds.json` fails startup loudly without overwriting the file. If a persisted inbound references a route group that no longer exists, it is disabled with an error status instead of silently rebinding to `default` so exit isolation is preserved.
+- Host mode is supported only on Linux and macOS, requires administrator privileges to create TUN devices, and needs an external `sing-box` binary in `PATH` if VLESS, VMess, or hysteria2 inbounds are enabled.
 - Only IPv4 tunnels are supported.
 
 <details>
@@ -215,7 +217,9 @@ VPNGATE_API_URL=https://<password>@vpngate-proxy.example.workers.dev/api/iphone/
 | --- | --- | --- |
 | `/api/state` | `GET` | Current gateway state |
 | `/api/nodes` | `GET` | Sanitized node list with IP purity (`purity`) |
-| `/api/route` | `GET`, `PUT` | Read or set automatic, country, or fixed-node routing |
+| `/api/route` | `GET`, `PUT` | Read or set automatic, country, or fixed-node routing for the `default` group |
+| `/api/route-groups`, `/api/route-groups/{id}` | `GET`, `POST`, `PUT`, `DELETE` | List, create, update, toggle, or delete reusable route groups (up to 16; groups bound by inbounds cannot be deleted) |
+| `/api/inbounds`, `/api/inbounds/{id}`, `/api/inbounds/{id}/toggle` | `GET`, `POST`, `PUT`, `DELETE`, `POST` | Manage dynamic `mixed`, VLESS, VMess, and hysteria2 inbounds (up to 32) and generate share URIs |
 | `/api/blacklist` | `GET` | Blacklisted nodes |
 | `/api/logs`, `/api/logs/stream` | `GET`, `GET` SSE | Recent logs and live log stream |
 | `/api/actions/update-nodes` | `POST` | Fetch and benchmark nodes immediately |

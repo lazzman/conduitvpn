@@ -77,8 +77,15 @@ func (s *Server) handleSocks5(client net.Conn, br *bufio.Reader) {
 		_, _ = client.Write(socksReply(0x05, nil)) // connection refused
 		return
 	}
+	if !s.trackConn(upstream) {
+		_ = upstream.Close()
+		return
+	}
+	defer func() {
+		s.untrackConn(upstream)
+		_ = upstream.Close()
+	}()
 	if _, err := client.Write(socksReply(0x00, nil)); err != nil {
-		upstream.Close()
 		return
 	}
 	relay(client, upstream)

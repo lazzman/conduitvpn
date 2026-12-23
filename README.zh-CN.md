@@ -94,7 +94,7 @@ go run ./cmd/conduitvpn --demo
   <img src="./docs/architecture.svg" width="100%" alt="ConduitVPN 在容器全隧道与宿主机受控路由模式下的生产运行架构。">
 </p>
 
-监督器独占一条隧道的生命周期：
+每个可复用路由组（最多 16 个）共享节点池并运行各自独立的隧道监督槽位：
 
 ```text
 IDLE -> FETCHING -> CONNECTING -> CONNECTED -> PROBING -> STABLE
@@ -103,18 +103,20 @@ IDLE -> FETCHING -> CONNECTING -> CONNECTED -> PROBING -> STABLE
 
 | 模式 | 适用场景 | 路由行为 | 入站协议 |
 | --- | --- | --- | --- |
-| `NETWORK_MODE=container` | Docker 生产部署 | OpenVPN 接受 `redirect-gateway`；`netfix` 使用连接标记修复入站回包路由。 | HTTP、SOCKS5、可选 hysteria2 |
-| `NETWORK_MODE=host` | 直接运行于 Linux 或 macOS | OpenVPN 使用 `--route-nopull`；`egress` 仅让受控 socket 经由隧道。 | 仅 HTTP 和 SOCKS5 |
+| `NETWORK_MODE=container` | Docker 生产部署 | 所有隧道槽位统一使用 OpenVPN `--route-nopull` 与每组独立策略路由（`SO_MARK` + `ip rule` + 独立路由表），多路由组共存且不改写容器默认路由；启动时保留 `netfix` 为容器服务端口配置入站回包规则。 | HTTP/SOCKS5（`mixed`）、VLESS、VMess、hysteria2（容器内置 `sing-box`） |
+| `NETWORK_MODE=host` | 直接运行于 Linux 或 macOS | 所有隧道槽位统一使用 OpenVPN `--route-nopull`；`egress` 仅让受控 socket 经由对应路由组的隧道。 | 内置 HTTP/SOCKS5（`mixed`）；启用 VLESS/VMess/hysteria2 需在 `PATH` 中安装 `sing-box` |
 
-两种模式下，隧道不可用时均会保护代理流量免于直连泄漏。host 模式不会修改系统默认路由：Linux 使用 socket mark 和策略路由，macOS 将受控 socket 绑定至 OpenVPN 的 `utun` 接口。
+两种模式下，路由组隧道不可用时代理出站均按 fail-closed 拒绝直连泄漏，且不会劫持宿主机或容器默认路由。Linux 为每个路由组分配独立 `SO_MARK` 与策略路由表（同时拒绝 IPv6 与宿主机回环目标）；macOS 将受控 socket 直接绑定到该组对应的 OpenVPN `utun` 接口，并通过仅支持 TCP 的回环 SOCKS5 桥接转发 `sing-box` 出站（DNS 自动使用 `tcp://`，经桥接的 UDP 目标会被显式拒绝）。
 
 ## 安全与兼容性
 
 - 生产启动必须显式指定 `NETWORK_MODE=container` 或 `NETWORK_MODE=host`。
-- 非回环地址监听的代理必须设置 `LOCAL_PROXY_USER` 与至少 16 位的密码；Docker 部署始终要求代理认证。
+- 非回环地址监听的 `mixed`（HTTP/SOCKS5）入站必须设置用户名与至少 16 位密码；hysteria2 密码至少 16 位；VLESS 强制启用 TLS。Docker 部署始终要求代理认证。
 - 首次生产启动必须设置 `UI_USER` 与至少 16 位的 `UI_PASSWORD`。凭据以加盐 PBKDF2 哈希保存，会话 Cookie 为 HttpOnly 和 SameSite=Strict。
 - 控制台位于随机 24 位十六进制路径下；生产环境的 `/` 返回 `404`。`GET /healthz` 保持无认证，以供健康检查使用。
-- host 模式仅支持 Linux/macOS，创建 TUN 设备需要管理员权限，且不支持 hysteria2。
+- 路由组（最多 16 个）持久化在 `route_groups.json`（权限 `0600`）中。仅当首次升级且 `route_groups.json` 不存在时，才会从 `route.json` 或 `ROUTE_*` 环境变量迁移默认组；损坏、不可读或为空数组（`[]`）的 `route_groups.json` 会直接报错中止启动且绝不覆盖原文件。
+- 动态代理入站（最多 32 个）持久化在 `inbounds.json`（权限 `0600`）中。仅当首次升级且 `inbounds.json` 文件尚不存在时，才会从 `LOCAL_PROXY_*` 与 `HY2_*` 在内存中初始化 `default` 组入站（在后续入站变更时写入文件；若旧环境变量值无效会明确报错中止启动）；一旦 `inbounds.json` 存在，可读文件（包括空数组 `[]`）即作为唯一权威配置、不再用旧环境变量回填，而损坏或不可读的 `inbounds.json` 会直接报错中止启动且绝不覆盖原文件。若已保存入站绑定的路由组已不存在，该入站会自动停用并标记错误状态，不会静默改绑到 `default`，以严格保持出口隔离。
+- host 模式仅支持 Linux/macOS，创建 TUN 设备需要管理员权限；如需启用 VLESS、VMess 或 hysteria2 入站，宿主机需在 `PATH` 中提供 `sing-box` 可执行文件。
 - 仅支持 IPv4 隧道。
 
 <details>
@@ -215,7 +217,9 @@ VPNGATE_API_URL=https://<password>@vpngate-proxy.example.workers.dev/api/iphone/
 | --- | --- | --- |
 | `/api/state` | `GET` | 当前网关状态 |
 | `/api/nodes` | `GET` | 脱敏节点列表（含 IP 纯净度 `purity`） |
-| `/api/route` | `GET`、`PUT` | 读取或设置自动、国家地区、固定节点路由 |
+| `/api/route` | `GET`、`PUT` | 读取或设置 `default` 路由组的自动、国家地区、固定节点路由 |
+| `/api/route-groups`、`/api/route-groups/{id}` | `GET`、`POST`、`PUT`、`DELETE` | 查询、创建、更新、启停或删除可复用路由组（最多 16 个；已被入站绑定的组不可删除） |
+| `/api/inbounds`、`/api/inbounds/{id}`、`/api/inbounds/{id}/toggle` | `GET`、`POST`、`PUT`、`DELETE`、`POST` | 动态管理 `mixed`、VLESS、VMess、hysteria2 入站（最多 32 个）并生成分享 URI |
 | `/api/blacklist` | `GET` | 黑名单节点 |
 | `/api/logs`、`/api/logs/stream` | `GET`、`GET` SSE | 最近日志和实时日志流 |
 | `/api/actions/update-nodes` | `POST` | 立即拉取并测速 |

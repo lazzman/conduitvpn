@@ -529,11 +529,16 @@ func (m *Manager) refreshNodes(ctx context.Context, foreground bool) []*node.Nod
 		return m.candidateSnapshot()
 	}
 	if foreground {
-		m.mu.Lock()
-		connected := m.state == StateConnected
-		m.mu.Unlock()
-		if !connected {
-			m.setState(StateFetching, "")
+		for _, slot := range m.allSlots() {
+			if !slot.isEnabled() {
+				continue
+			}
+			slot.mu.Lock()
+			connected := slot.state == StateConnected
+			slot.mu.Unlock()
+			if !connected {
+				slot.setState(StateFetching, "")
+			}
 		}
 	}
 	sources := m.beginSourceRefresh()
@@ -794,7 +799,6 @@ func (m *Manager) collectRetainedHistory(existing []*node.Node, freshKeys map[st
 	if ttl <= 0 || len(existing) == 0 {
 		return nil
 	}
-	cur := m.currentNode()
 	seen := make(map[string]struct{}, len(existing))
 	retained := make([]retainedCandidate, 0)
 
@@ -811,7 +815,7 @@ func (m *Manager) collectRetainedHistory(existing []*node.Node, freshKeys map[st
 		}
 		seen[key] = struct{}{}
 
-		protected := isSameNode(old, cur) || m.isFixedNode(old)
+		protected := m.isProtectedNode(old)
 		if !protected && m.isBlacklisted(old) {
 			continue
 		}
@@ -1076,13 +1080,15 @@ func (m *Manager) markNodeAlive(n *node.Node) {
 	}
 	nowStr := m.now().UTC().Format(time.RFC3339)
 
-	m.mu.Lock()
-	if m.current != nil && isSameNode(m.current, n) {
-		c := cloneNode(m.current)
-		c.LastAliveAt = nowStr
-		m.current = c
+	for _, slot := range m.allSlots() {
+		slot.mu.Lock()
+		if slot.current != nil && isSameNode(slot.current, n) {
+			c := cloneNode(slot.current)
+			c.LastAliveAt = nowStr
+			slot.current = c
+		}
+		slot.mu.Unlock()
 	}
-	m.mu.Unlock()
 
 	key := nodeDedupKey(n)
 	m.candidateMu.Lock()
@@ -1150,10 +1156,7 @@ func (m *Manager) setCandidatePool(nodes []*node.Node) {
 	m.candidateMu.Lock()
 	m.candidatePool = clean
 	m.candidateMu.Unlock()
-	select {
-	case m.candidateCh <- struct{}{}:
-	default:
-	}
+	m.broadcastCandidates()
 }
 
 func (m *Manager) candidateSnapshot() []*node.Node {
