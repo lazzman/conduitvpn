@@ -44,6 +44,8 @@ type Manager struct {
 
 	// Route groups and their isolated tunnel slots.
 	egressAlloc     *egress.Allocator
+	dialSem         chan struct{}
+	standbySem      chan struct{}
 	slotsMu         sync.RWMutex
 	slots           map[string]*tunnelSlot
 	slotOrder       []string
@@ -165,6 +167,8 @@ func New(cfg config.Config) *Manager {
 		cfg:          cfg,
 		store:        state.NewStore(cfg.DataDir),
 		egressAlloc:  egress.NewGroupAllocator(),
+		dialSem:      make(chan struct{}, maxGlobalDialConcurrency),
+		standbySem:   make(chan struct{}, maxGlobalStandbyConcurrency),
 		slots:        map[string]*tunnelSlot{},
 		blacklist:    map[string]state.BlacklistEntry{},
 		sourceStatus: VPNGateSourceStatus{Mirrors: []string{}, Attempts: []VPNGateSourceAttempt{}},
@@ -187,6 +191,35 @@ func New(cfg config.Config) *Manager {
 
 func (m *Manager) useIsolatedEgress() bool {
 	return m.cfg.NetworkMode == "container" || m.cfg.NetworkMode == "host"
+}
+
+func (m *Manager) connectConcurrency() int {
+	n := m.cfg.ConnectConcurrency
+	if n <= 0 {
+		return defaultConnectConcurrency
+	}
+	if n > maxConnectConcurrency {
+		return maxConnectConcurrency
+	}
+	return n
+}
+
+func (m *Manager) warmStandbyEnabled() bool {
+	return m.cfg.WarmStandby && !m.demo
+}
+
+func (m *Manager) connectTimeout() time.Duration {
+	if m.cfg.ConnectTimeout > 0 {
+		return m.cfg.ConnectTimeout
+	}
+	return defaultConnectTimeout
+}
+
+func (m *Manager) probeTimeout() time.Duration {
+	if m.cfg.ProbeTimeout > 0 {
+		return m.cfg.ProbeTimeout
+	}
+	return defaultProbeTimeout
 }
 
 func (m *Manager) allocateSlotEgress() (egress.Policy, *egress.Controller, error) {
@@ -1109,6 +1142,7 @@ func (m *Manager) BlacklistHost(host, reason string) (int, error) {
 			if !s.isEnabled() {
 				continue
 			}
+			s.invalidateStandbyIfHost(host)
 			if cur := s.currentNode(); cur != nil && cur.HostName == host && !s.isFixedNode(cur) {
 				s.notifyModeChanged()
 			}
@@ -1233,18 +1267,18 @@ func (m *Manager) verifyBlacklistedNode(ctx context.Context, n *node.Node) error
 		return err
 	}
 	defer tun.Stop()
-	if err := tun.WaitHandshakeContext(ctx, m.cfg.ConnectTimeout); err != nil {
+	if err := tun.WaitHandshakeContext(ctx, m.connectTimeout()); err != nil {
 		return err
-	}
-	if !sleepCtx(ctx, m.cfg.ProbeSettle) {
-		return ctx.Err()
 	}
 	device := tun.Device()
 	if device == "" {
 		return errors.New("OpenVPN did not report a tunnel device")
 	}
+	if err := waitForDeviceReady(ctx, device, m.cfg.ProbeSettle); err != nil {
+		return err
+	}
 
-	prober, cleanupRoute, err := health.NewDeviceProber(m.cfg.HealthAddr, m.cfg.ProbeTimeout, device)
+	prober, cleanupRoute, err := health.NewDeviceProber(m.cfg.HealthAddr, m.probeTimeout(), device)
 	if err != nil {
 		return err
 	}
@@ -1260,7 +1294,7 @@ func (m *Manager) verifyBlacklistedNode(ctx context.Context, n *node.Node) error
 		} else {
 			lastErr = err
 		}
-		if i+1 < tries && !sleepCtx(ctx, m.cfg.ProbeInterval) {
+		if i+1 < tries && !sleepCtx(ctx, initialProbeRetryDelay) {
 			return ctx.Err()
 		}
 	}

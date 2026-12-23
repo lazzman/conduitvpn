@@ -125,6 +125,55 @@ func TestBuiltinMirrorsConfig(t *testing.T) {
 	}
 }
 
+func TestFastConnectDefaultsAndEnvOverrides(t *testing.T) {
+	for _, key := range []string{
+		"CONNECT_TIMEOUT_SECONDS",
+		"CONNECT_CONCURRENCY",
+		"WARM_STANDBY",
+		"PROBE_SETTLE_SECONDS",
+		"PROBE_TIMEOUT_SECONDS",
+		"INITIAL_PROBE_TRIES",
+		"BENCH_TIMEOUT_SECONDS",
+	} {
+		t.Setenv(key, "")
+	}
+	cfg := Load()
+	if cfg.ConnectTimeout != 15*time.Second {
+		t.Fatalf("ConnectTimeout = %v, want 15s", cfg.ConnectTimeout)
+	}
+	if cfg.ConnectConcurrency != 4 {
+		t.Fatalf("ConnectConcurrency = %d, want 4", cfg.ConnectConcurrency)
+	}
+	if !cfg.WarmStandby {
+		t.Fatal("WarmStandby should default to true")
+	}
+	if cfg.ProbeSettle != 0 {
+		t.Fatalf("ProbeSettle = %v, want 0", cfg.ProbeSettle)
+	}
+	if cfg.ProbeTimeout != 4*time.Second {
+		t.Fatalf("ProbeTimeout = %v, want 4s", cfg.ProbeTimeout)
+	}
+	if cfg.InitialProbeTries != 2 {
+		t.Fatalf("InitialProbeTries = %d, want 2", cfg.InitialProbeTries)
+	}
+	if cfg.BenchTimeout != 4*time.Second {
+		t.Fatalf("BenchTimeout = %v, want 4s", cfg.BenchTimeout)
+	}
+
+	t.Setenv("CONNECT_CONCURRENCY", "99")
+	if got := Load().ConnectConcurrency; got != 12 {
+		t.Fatalf("clamped high ConnectConcurrency = %d, want 12", got)
+	}
+	t.Setenv("CONNECT_CONCURRENCY", "0")
+	if got := Load().ConnectConcurrency; got != 1 {
+		t.Fatalf("clamped low ConnectConcurrency = %d, want 1", got)
+	}
+	t.Setenv("WARM_STANDBY", "false")
+	if Load().WarmStandby {
+		t.Fatal("WARM_STANDBY=false should disable WarmStandby")
+	}
+}
+
 func TestParseProxyValue(t *testing.T) {
 	cases := []struct {
 		name       string

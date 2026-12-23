@@ -32,6 +32,7 @@ const (
 	EventAuthFail                   // AUTH_FAILED
 	EventTunFail                    // TUN/TAP unavailable
 	EventFatal                      // unrecoverable openvpn error line
+	EventConnectFail                // immediate pre-handshake transport/TLS failure
 	EventExit                       // process reaped
 )
 
@@ -45,6 +46,8 @@ func (t EventType) String() string {
 		return "tun_fail"
 	case EventFatal:
 		return "fatal"
+	case EventConnectFail:
+		return "connect_fail"
 	case EventExit:
 		return "exit"
 	default:
@@ -75,7 +78,10 @@ type Tunnel struct {
 	device      string
 	mu          sync.Mutex
 	killed      bool
+	handshaked  bool
 }
+
+const stopGraceTimeout = 1500 * time.Millisecond
 
 func New() *Tunnel {
 	return &Tunnel{
@@ -122,6 +128,7 @@ func (t *Tunnel) Start(opts Options) error {
 	}
 	t.cmd = nil
 	t.killed = false
+	t.handshaked = false
 	t.mu.Unlock()
 
 	cmd := exec.Command("openvpn", openVPNArgs(opts)...)
@@ -162,6 +169,9 @@ func openVPNArgs(opts Options) []string {
 		"--dev", dev,
 		"--dev-type", "tun",
 		"--verb", fmt.Sprint(verb),
+		"--connect-retry", "1",
+		"--connect-timeout", "5",
+		"--resolv-retry", "2",
 	}
 	if opts.AuthFile != "" {
 		args = append(args, "--auth-user-pass", opts.AuthFile)
@@ -197,6 +207,8 @@ func (t *Tunnel) WaitHandshakeContext(ctx context.Context, timeout time.Duration
 				return fmt.Errorf("%w: %s", ErrTunUnavailable, ev.Line)
 			case EventFatal:
 				return fmt.Errorf("openvpn fatal: %s", ev.Line)
+			case EventConnectFail:
+				return fmt.Errorf("connect failed: %s", ev.Line)
 			case EventExit:
 				return fmt.Errorf("openvpn exited before handshake: %s", ev.Line)
 			}
@@ -223,7 +235,7 @@ func (t *Tunnel) Stop() error {
 	select {
 	case <-t.exitCh:
 		return nil
-	case <-time.After(5 * time.Second):
+	case <-time.After(stopGraceTimeout):
 		_ = syscall.Kill(-pgid, syscall.SIGKILL)
 		<-t.exitCh
 		return nil
@@ -251,11 +263,20 @@ func (t *Tunnel) scan(r io.Reader, tag string) {
 	}
 }
 
+func (t *Tunnel) isHandshaked() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.handshaked
+}
+
 func (t *Tunnel) classify(line string) {
 	t.captureDevice(line)
 	lower := strings.ToLower(line)
 	switch {
 	case strings.Contains(lower, "initialization sequence completed"):
+		t.mu.Lock()
+		t.handshaked = true
+		t.mu.Unlock()
 		t.emit(EventHandshake, line)
 	case strings.Contains(lower, "auth_failed") || strings.Contains(lower, "authentication failure"):
 		t.emit(EventAuthFail, line)
@@ -266,9 +287,20 @@ func (t *Tunnel) classify(line string) {
 		t.emit(EventTunFail, line)
 	case strings.Contains(lower, "fatal error") || strings.Contains(lower, "exiting due to fatal error"):
 		t.emit(EventFatal, line)
+	case !t.isHandshaked() && isImmediateConnectFailure(lower):
+		t.emit(EventConnectFail, line)
 	default:
 		t.emit(EventLog, line)
 	}
+}
+
+func isImmediateConnectFailure(lower string) bool {
+	return strings.Contains(lower, "connection refused") ||
+		strings.Contains(lower, "network is unreachable") ||
+		strings.Contains(lower, "no route to host") ||
+		strings.Contains(lower, "host is unreachable") ||
+		strings.Contains(lower, "tls key negotiation failed") ||
+		strings.Contains(lower, "tls handshake failed")
 }
 
 func (t *Tunnel) captureDevice(line string) {

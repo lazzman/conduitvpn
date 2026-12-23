@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"sort"
+	"strings"
 	"time"
 
 	"conduitvpn/internal/logx"
@@ -227,9 +228,21 @@ func (manager *Manager) preferRecentlyVerified(nodes []*node.Node) []*node.Node 
 		if iOK && !iAt.Equal(jAt) {
 			return iAt.After(jAt)
 		}
+		iDeadTCP := isKnownDeadTCP(out[leftIndex])
+		jDeadTCP := isKnownDeadTCP(out[rightIndex])
+		if iDeadTCP != jDeadTCP {
+			return !iDeadTCP
+		}
 		return false
 	})
 	return out
+}
+
+func isKnownDeadTCP(n *node.Node) bool {
+	if n == nil {
+		return false
+	}
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(n.RemoteProto)), "tcp") && n.Tested && n.LatencyMS == 0
 }
 
 func (m *Manager) seedDemoPurity(nodes []*node.Node) {

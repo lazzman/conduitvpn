@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"conduitvpn/internal/egress"
@@ -79,6 +80,16 @@ type tunnelSlot struct {
 	// tun is owned exclusively by the slot's supervisor goroutine (or tests).
 	tun *tunnel.Tunnel
 
+	standbyMu       sync.Mutex
+	standby         *warmStandby
+	standbyCancel   context.CancelFunc
+	standbyDone     chan struct{}
+	standbyRouteKey string
+	standbyExclude  string
+	standbyWakeCh   chan struct{}
+
+	cleanup asyncTracker
+
 	modeCh      chan struct{}
 	candidateCh chan struct{}
 
@@ -97,10 +108,15 @@ type tunnelSlot struct {
 	runFn func(context.Context)
 
 	// Optional test hooks for deterministic connectLoop verification.
-	testLiveFn    func() bool
-	testConnectFn func(context.Context, *node.Node) error
-	testMonitorFn func(context.Context, *node.Node, time.Duration) error
+	testLiveFn      func() bool
+	testConnectFn   func(context.Context, *node.Node) error
+	testMonitorFn   func(context.Context, *node.Node, time.Duration) error
+	testDialFn      func(context.Context, *node.Node) (*dialedCandidate, error)
+	testPromoteFn   func(*warmStandby) error
+	testVerifyDevFn func(context.Context, string, time.Duration) error
 }
+
+var tmpFileSeq atomic.Uint64
 
 func newTunnelSlot(m *Manager, rg state.RouteGroup, policy egress.Policy, ctl *egress.Controller) *tunnelSlot {
 	return &tunnelSlot{
@@ -108,7 +124,7 @@ func newTunnelSlot(m *Manager, rg state.RouteGroup, policy egress.Policy, ctl *e
 		id:          rg.ID,
 		policy:      policy,
 		egress:      ctl,
-		prober:      health.NewProber(m.cfg.HealthAddr, m.cfg.ProbeTimeout, ctl),
+		prober:      health.NewProber(m.cfg.HealthAddr, m.probeTimeout(), ctl),
 		name:        rg.Name,
 		mode:        rg.Mode,
 		country:     rg.Country,
@@ -117,6 +133,7 @@ func newTunnelSlot(m *Manager, rg state.RouteGroup, policy egress.Policy, ctl *e
 		state:       StateIdle,
 		modeCh:      make(chan struct{}, 1),
 		candidateCh: make(chan struct{}, 1),
+		standbyWakeCh: make(chan struct{}, 1),
 	}
 }
 
@@ -221,15 +238,26 @@ func (s *tunnelSlot) liveTunnel() bool {
 }
 
 func (s *tunnelSlot) stopTunnel() {
+	s.clearStandby(true)
 	s.egress.Clear()
 	if s.tun != nil {
 		_ = s.tun.Stop()
 		s.tun = nil
 	}
+	s.cleanup.Wait()
 	s.mu.Lock()
 	s.current = nil
 	s.target = nil
 	s.mu.Unlock()
+}
+
+func (s *tunnelSlot) stopTunnelAsync(tun *tunnel.Tunnel) {
+	if tun == nil {
+		return
+	}
+	s.cleanup.Go(func() {
+		_ = tun.Stop()
+	})
 }
 
 func (s *tunnelSlot) notifyCandidates() {
@@ -552,6 +580,272 @@ func deprioritizeHost(nodes []*node.Node, host string) []*node.Node {
 }
 
 func (s *tunnelSlot) connectLoop(ctx context.Context, nodes []*node.Node) error {
+	if s.testConnectFn != nil {
+		return s.connectLoopSerial(ctx, nodes)
+	}
+	return s.connectLoopParallel(ctx, nodes)
+}
+
+func (s *tunnelSlot) monitorActive(ctx context.Context, n *node.Node) error {
+	if s.testMonitorFn != nil {
+		return s.testMonitorFn(ctx, n, 0)
+	}
+	return s.monitor(ctx, n)
+}
+
+func (s *tunnelSlot) connectLoopParallel(ctx context.Context, nodes []*node.Node) error {
+	keepOnExhaust := s.liveTunnel()
+	attempted := make(map[string]bool)
+	rotateHost := s.takeRotateFrom()
+	if rotateHost != "" {
+		nodes = deprioritizeHost(nodes, rotateHost)
+	}
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		eligible := make([]*node.Node, 0, len(nodes))
+		for _, cand := range nodes {
+			if cand == nil || attempted[candidateKey(cand)] {
+				continue
+			}
+			if s.mgr.isBlacklisted(cand) && !s.isFixedNode(cand) {
+				continue
+			}
+			eligible = append(eligible, cand)
+		}
+
+		if len(eligible) == 0 {
+			if keepOnExhaust && s.liveTunnel() {
+				cur := s.currentNode()
+				if cur == nil {
+					s.stopTunnel()
+					return errors.New("all candidates exhausted")
+				}
+				logx.Warn("all candidates failed; keeping current tunnel", "group", s.id, "host", cur.HostName)
+				err := s.monitorActive(ctx, cur)
+				if ctx.Err() != nil {
+					s.stopTunnel()
+					return ctx.Err()
+				}
+				if errors.Is(err, errModeChanged) {
+					next, ok := s.cachedCandidates()
+					if !ok {
+						return errModeChanged
+					}
+					rotateHost = s.takeRotateFrom()
+					nodes = deprioritizeHost(next, rotateHost)
+					keepOnExhaust = true
+					attempted = make(map[string]bool)
+					logx.Info("route mode changed; re-evaluating candidates", "group", s.id)
+					continue
+				}
+				logx.Warn("node degraded, drifting", "group", s.id, "host", cur.HostName, "err", err)
+				s.mgr.markBlacklisted(cur, err.Error())
+				s.stopTunnel()
+				return err
+			}
+			if s.tun != nil || s.egress.Ready() {
+				s.stopTunnel()
+			}
+			return errors.New("all candidates exhausted")
+		}
+
+		var activeNode *node.Node
+		cur := s.currentNode()
+		currentHost := ""
+		if cur != nil {
+			currentHost = cur.HostName
+		}
+
+		// Reuse the active tunnel immediately when the top eligible candidate is
+		// already serving and not being rotated away.
+		if s.liveTunnel() && currentHost != "" && eligible[0].HostName == currentHost && currentHost != rotateHost {
+			activeNode = eligible[0]
+			attempted[candidateKey(activeNode)] = true
+			s.setState(StateConnected, activeNode.HostName)
+			logx.Info("already on target node", "group", s.id, "host", activeNode.HostName)
+		}
+
+		// Fast path: promote a pre-warmed, health-verified standby tunnel in milliseconds.
+		mode, _, _ := s.routeConfig()
+		if activeNode == nil && mode != "fixed" {
+			exclude := map[string]bool{}
+			if rotateHost != "" {
+				exclude[rotateHost] = true
+			}
+			if currentHost != "" {
+				exclude[currentHost] = true
+			}
+			promoted, ok, perr := s.tryPromoteStandby(ctx, exclude)
+			if perr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if errors.Is(perr, errLocalFailure) {
+					done, nextNodes, nextRotate, retErr := s.handleLocalFailure(ctx, perr)
+					if done {
+						return retErr
+					}
+					if nextNodes != nil {
+						nodes = nextNodes
+					}
+					rotateHost = nextRotate
+					keepOnExhaust = true
+					attempted = make(map[string]bool)
+					continue
+				}
+			}
+			if ok {
+				activeNode = promoted
+				rotateHost = ""
+				attempted[candidateKey(activeNode)] = true
+			}
+		}
+
+		// If the current tunnel was already blacklisted (degraded) and standby
+		// promotion missed, tear down the dead tunnel before racing.
+		if activeNode == nil && s.liveTunnel() && cur != nil && s.mgr.isBlacklisted(cur) && !s.isFixedNode(cur) {
+			s.stopTunnel()
+			keepOnExhaust = false
+		}
+
+		// Parallel race across multiple candidates when no warm standby is available.
+		if activeNode == nil {
+			conc := s.mgr.connectConcurrency()
+			if mode == "fixed" || len(eligible) <= 1 {
+				conc = 1
+			}
+			winner, failedKeys, err := s.raceConnect(ctx, eligible, conc)
+			for _, key := range failedKeys {
+				attempted[key] = true
+			}
+			if err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				if errors.Is(err, errModeChanged) {
+					next, ok := s.cachedCandidates()
+					if !ok {
+						return errModeChanged
+					}
+					rotateHost = s.takeRotateFrom()
+					nodes = deprioritizeHost(next, rotateHost)
+					keepOnExhaust = s.liveTunnel()
+					attempted = make(map[string]bool)
+					logx.Info("route mode changed; re-evaluating candidates", "group", s.id)
+					continue
+				}
+				if errors.Is(err, errLocalFailure) {
+					done, nextNodes, nextRotate, retErr := s.handleLocalFailure(ctx, err)
+					if done {
+						return retErr
+					}
+					if nextNodes != nil {
+						nodes = nextNodes
+					}
+					rotateHost = nextRotate
+					keepOnExhaust = true
+					attempted = make(map[string]bool)
+					continue
+				}
+				for _, cand := range eligible {
+					attempted[candidateKey(cand)] = true
+				}
+				if latest := s.mgr.candidateSnapshot(); len(latest) > 0 {
+					nodes = s.selectCandidates(latest)
+					if rotateHost != "" {
+						nodes = deprioritizeHost(nodes, rotateHost)
+					}
+				}
+				continue
+			}
+			activeNode = winner
+			rotateHost = ""
+			attempted[candidateKey(activeNode)] = true
+		}
+
+		err := s.monitorActive(ctx, activeNode)
+		if ctx.Err() != nil {
+			s.stopTunnel()
+			return ctx.Err()
+		}
+		if errors.Is(err, errModeChanged) {
+			next, ok := s.cachedCandidates()
+			if !ok {
+				return errModeChanged
+			}
+			rotateHost = s.takeRotateFrom()
+			nodes = deprioritizeHost(next, rotateHost)
+			keepOnExhaust = true
+			attempted = make(map[string]bool)
+			logx.Info("route mode changed; re-evaluating candidates", "group", s.id)
+			continue
+		}
+		logx.Warn("node degraded, drifting", "group", s.id, "host", activeNode.HostName, "err", err)
+		s.mgr.markBlacklisted(activeNode, err.Error())
+		if latest := s.mgr.candidateSnapshot(); len(latest) > 0 {
+			nodes = s.selectCandidates(latest)
+		}
+		attempted = make(map[string]bool)
+		rotateHost = ""
+		// If a warm standby is already verified, keep the current egress slot intact
+		// for an instant make-before-break Switch on the next iteration; otherwise
+		// tear down the dead tunnel immediately so failover races cleanly.
+		if s.hasReadyStandbyExcluding(activeNode.HostName) {
+			keepOnExhaust = false
+		} else {
+			s.stopTunnel()
+			keepOnExhaust = false
+		}
+	}
+}
+
+func (s *tunnelSlot) handleLocalFailure(ctx context.Context, err error) (done bool, nextNodes []*node.Node, nextRotate string, retErr error) {
+	if s.liveTunnel() {
+		cur := s.currentNode()
+		if cur == nil {
+			s.stopTunnel()
+			return true, nil, "", err
+		}
+		monitorFn := s.monitorFor
+		if s.testMonitorFn != nil {
+			monitorFn = s.testMonitorFn
+		}
+		merr := monitorFn(ctx, cur, s.mgr.cfg.ProbeInterval)
+		if ctx.Err() != nil {
+			s.stopTunnel()
+			return true, nil, "", ctx.Err()
+		}
+		if errors.Is(merr, errModeChanged) {
+			next, ok := s.cachedCandidates()
+			if !ok {
+				return true, nil, "", errModeChanged
+			}
+			rot := s.takeRotateFrom()
+			logx.Info("route mode changed; re-evaluating candidates", "group", s.id)
+			return false, deprioritizeHost(next, rot), rot, nil
+		}
+		if errors.Is(merr, errLocalRetry) {
+			if latest := s.mgr.candidateSnapshot(); len(latest) > 0 {
+				return false, s.selectCandidates(latest), "", nil
+			}
+			return false, nil, "", nil
+		}
+		logx.Warn("preserved tunnel degraded during local-failure backoff", "group", s.id, "host", cur.HostName, "err", merr)
+		s.mgr.markBlacklisted(cur, merr.Error())
+		s.stopTunnel()
+		return true, nil, "", merr
+	}
+	if !sleepCtx(ctx, s.mgr.cfg.ProbeInterval) {
+		return true, nil, "", ctx.Err()
+	}
+	return true, nil, "", err
+}
+
+func (s *tunnelSlot) connectLoopSerial(ctx context.Context, nodes []*node.Node) error {
 	keepOnExhaust := s.liveTunnel()
 	attempted := make(map[string]bool)
 	if rotateHost := s.takeRotateFrom(); rotateHost != "" {
@@ -705,6 +999,9 @@ func (s *tunnelSlot) monitor(ctx context.Context, n *node.Node) error {
 
 func (s *tunnelSlot) monitorFor(ctx context.Context, n *node.Node, retryAfter time.Duration) error {
 	s.setState(StateConnected, n.HostName)
+	if retryAfter == 0 {
+		s.ensureStandbyWarmer(ctx, n.HostName)
+	}
 	fails := 0
 	var lastAliveMark time.Time
 	ticker := time.NewTicker(s.mgr.cfg.ProbeInterval)
@@ -811,7 +1108,7 @@ func (s *tunnelSlot) prepareFiles(n *node.Node) (string, string, error) {
 }
 
 func writePrivateFile(path string, data []byte) error {
-	tmp := fmt.Sprintf("%s.tmp.%d", path, time.Now().UnixNano())
+	tmp := fmt.Sprintf("%s.tmp.%d.%d", path, time.Now().UnixNano(), tmpFileSeq.Add(1))
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}

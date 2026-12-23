@@ -50,15 +50,17 @@ type Config struct {
 	HY2ObfsPassword string
 
 	// Tunnel (M2)
-	ConnectTimeout    time.Duration
-	ProbeSettle       time.Duration
-	ProbeInterval     time.Duration
-	ProbeTimeout      time.Duration
-	HealthMaxFails    int
-	InitialProbeTries int
-	HealthAddr        string
-	OpenVPNAuthUser   string
-	OpenVPNAuthPass   string
+	ConnectTimeout     time.Duration
+	ConnectConcurrency int
+	WarmStandby        bool
+	ProbeSettle        time.Duration
+	ProbeInterval      time.Duration
+	ProbeTimeout       time.Duration
+	HealthMaxFails     int
+	InitialProbeTries  int
+	HealthAddr         string
+	OpenVPNAuthUser    string
+	OpenVPNAuthPass    string
 
 	// Proxy (M3)
 	LocalProxyHost string
@@ -146,7 +148,7 @@ func Load() Config {
 		MaxScanRows:      envInt("MAX_SCAN_ROWS", 300),
 		NodeHistoryTTL:   parseNodeHistoryTTL(),
 		BenchConcurrency: envInt("BENCH_CONCURRENCY", 50),
-		BenchTimeout:     time.Duration(envInt("BENCH_TIMEOUT_SECONDS", 10)) * time.Second,
+		BenchTimeout:     time.Duration(envInt("BENCH_TIMEOUT_SECONDS", 4)) * time.Second,
 		LogLevel:         envStr("LOG_LEVEL", "info"),
 
 		UpstreamProxy: parseUpstreamProxy(),
@@ -162,15 +164,17 @@ func Load() Config {
 		HY2Password:     envStr("HY2_PASSWORD", ""),
 		HY2ObfsPassword: envStr("HY2_OBFS_PASSWORD", ""),
 
-		ConnectTimeout:    time.Duration(envInt("CONNECT_TIMEOUT_SECONDS", 40)) * time.Second,
-		ProbeSettle:       time.Duration(envInt("PROBE_SETTLE_SECONDS", 2)) * time.Second,
-		ProbeInterval:     time.Duration(envInt("PROBE_INTERVAL_SECONDS", 5)) * time.Second,
-		ProbeTimeout:      time.Duration(envInt("PROBE_TIMEOUT_SECONDS", 5)) * time.Second,
-		HealthMaxFails:    envInt("HEALTH_MAX_FAILS", 3),
-		InitialProbeTries: envInt("INITIAL_PROBE_TRIES", 3),
-		HealthAddr:        envStr("HEALTH_ADDR", "8.8.8.8:443"),
-		OpenVPNAuthUser:   envStr("OPENVPN_AUTH_USER", "vpn"),
-		OpenVPNAuthPass:   envStr("OPENVPN_AUTH_PASS", "vpn"),
+		ConnectTimeout:     time.Duration(envInt("CONNECT_TIMEOUT_SECONDS", 15)) * time.Second,
+		ConnectConcurrency: clampConnectConcurrency(envInt("CONNECT_CONCURRENCY", 4)),
+		WarmStandby:        envBool("WARM_STANDBY", true),
+		ProbeSettle:        time.Duration(envInt("PROBE_SETTLE_SECONDS", 0)) * time.Second,
+		ProbeInterval:      time.Duration(envInt("PROBE_INTERVAL_SECONDS", 5)) * time.Second,
+		ProbeTimeout:       time.Duration(envInt("PROBE_TIMEOUT_SECONDS", 4)) * time.Second,
+		HealthMaxFails:     envInt("HEALTH_MAX_FAILS", 3),
+		InitialProbeTries:  envInt("INITIAL_PROBE_TRIES", 2),
+		HealthAddr:         envStr("HEALTH_ADDR", "8.8.8.8:443"),
+		OpenVPNAuthUser:    envStr("OPENVPN_AUTH_USER", "vpn"),
+		OpenVPNAuthPass:    envStr("OPENVPN_AUTH_PASS", "vpn"),
 
 		LocalProxyHost: envStr("LOCAL_PROXY_HOST", "127.0.0.1"),
 		LocalProxyPort: envInt("LOCAL_PROXY_PORT", 7928),
@@ -192,6 +196,16 @@ func Load() Config {
 
 		LatencyInterval: time.Duration(envInt("LATENCY_INTERVAL_SECONDS", 10)) * time.Second,
 	}
+}
+
+func clampConnectConcurrency(v int) int {
+	if v < 1 {
+		return 1
+	}
+	if v > 12 {
+		return 12
+	}
+	return v
 }
 
 // DefaultDataDir selects a project-local directory for direct host runs while
