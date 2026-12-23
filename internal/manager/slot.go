@@ -393,6 +393,22 @@ func (s *tunnelSlot) hasEligibleCandidate(candidates []*node.Node) bool {
 	return false
 }
 
+func routeCandidateDetail(mode, country, fixed string) string {
+	switch mode {
+	case "country":
+		country = strings.TrimSpace(country)
+		if country != "" {
+			return "no candidates for country: " + strings.ToUpper(country)
+		}
+	case "fixed":
+		fixed = strings.TrimSpace(fixed)
+		if fixed != "" {
+			return "locked node not found in candidate pool: " + fixed
+		}
+	}
+	return "no candidates for route mode"
+}
+
 func (s *tunnelSlot) waitBackoff(ctx context.Context, d time.Duration) bool {
 	ctx = nonNilContext(ctx)
 	if d <= 0 {
@@ -437,7 +453,9 @@ func (s *tunnelSlot) run(ctx context.Context) {
 		candidates := s.selectCandidates(nodes)
 		if len(candidates) == 0 {
 			mode, country, fixed := s.routeConfig()
-			logx.Error("no candidates for current route mode", "group", s.id, "mode", mode, "country", country, "node", fixed)
+			detail := routeCandidateDetail(mode, country, fixed)
+			s.setState(StateDrifting, detail)
+			logx.Error("no candidates for current route mode", "group", s.id, "mode", mode, "country", country, "node", fixed, "detail", detail)
 			if !s.wait(ctx, s.mgr.refreshInterval()) && ctx.Err() != nil {
 				return
 			}

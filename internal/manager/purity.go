@@ -3,6 +3,7 @@ package manager
 import (
 	"context"
 	"errors"
+	"sort"
 	"time"
 
 	"conduitvpn/internal/logx"
@@ -195,7 +196,40 @@ func (m *Manager) preferNonHosting(nodes []*node.Node) []*node.Node {
 		}
 		rest = append(rest, n)
 	}
-	return append(preferred, rest...)
+	return append(m.preferRecentlyVerified(preferred), m.preferRecentlyVerified(rest)...)
+}
+
+// preferRecentlyVerified keeps the existing order for unverified nodes while
+// moving recently healthy tunnel nodes ahead of TCP-only candidates. This is a
+// preference, not an eligibility rule: a node without health history remains
+// available for failover.
+func (manager *Manager) preferRecentlyVerified(nodes []*node.Node) []*node.Node {
+	if len(nodes) < 2 {
+		return nodes
+	}
+	now := manager.now().UTC()
+	ttl := manager.nodeHistoryTTL()
+	verifiedTimes := make(map[*node.Node]time.Time, len(nodes))
+	for _, candidate := range nodes {
+		if candidate != nil && !manager.isBlacklisted(candidate) {
+			verifiedTimes[candidate], _ = recentTunnelVerifiedAt(candidate, now, ttl)
+		}
+	}
+	out := append([]*node.Node(nil), nodes...)
+	sort.SliceStable(out, func(leftIndex, rightIndex int) bool {
+		iAt := verifiedTimes[out[leftIndex]]
+		jAt := verifiedTimes[out[rightIndex]]
+		iOK := !iAt.IsZero()
+		jOK := !jAt.IsZero()
+		if iOK != jOK {
+			return iOK
+		}
+		if iOK && !iAt.Equal(jAt) {
+			return iAt.After(jAt)
+		}
+		return false
+	})
+	return out
 }
 
 func (m *Manager) seedDemoPurity(nodes []*node.Node) {

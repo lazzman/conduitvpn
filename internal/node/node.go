@@ -27,10 +27,12 @@ type Node struct {
 	RemoteProto string `json:"remote_proto"`
 
 	// Measured locally.
-	LatencyMS   int    `json:"latency_ms"` // 0 = unknown / unreachable
-	Tested      bool   `json:"tested"`
-	LastSeenAt  string `json:"last_seen_at,omitempty"`
-	LastAliveAt string `json:"last_alive_at,omitempty"`
+	LatencyMS            int    `json:"latency_ms"` // 0 = unknown / unreachable; TCP endpoint latency
+	Tested               bool   `json:"tested"`     // TCP endpoint reachability, not VPN health
+	LastSeenAt           string `json:"last_seen_at,omitempty"`
+	LastAliveAt          string `json:"last_alive_at,omitempty"` // legacy liveness timestamp, ambiguous in older persisted files
+	LastTCPReachableAt   string `json:"last_tcp_reachable_at,omitempty"`
+	LastTunnelVerifiedAt string `json:"last_tunnel_verified_at,omitempty"`
 }
 
 // SortByScore returns nodes ordered by VPNGate score, highest first.

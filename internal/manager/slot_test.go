@@ -272,6 +272,73 @@ func TestRouteGroupConcurrentAccessNoRace(t *testing.T) {
 	wg.Wait()
 }
 
+func TestRouteCandidateDetailDistinguishesMissingAndBlacklisted(t *testing.T) {
+	cases := []struct {
+		name                 string
+		mode, country, fixed string
+		want                 string
+	}{
+		{name: "country", mode: "country", country: "gb", want: "no candidates for country: GB"},
+		{name: "fixed", mode: "fixed", fixed: "vpn-gb-1", want: "locked node not found in candidate pool: vpn-gb-1"},
+		{name: "auto", mode: "auto", want: "no candidates for route mode"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := routeCandidateDetail(tc.mode, tc.country, tc.fixed); got != tc.want {
+				t.Fatalf("routeCandidateDetail() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFixedRouteStillRetriesItsPermanentlyBlacklistedTarget(t *testing.T) {
+	m := testManager(t, "fixed", "", "vpn-kr-1")
+	target := &node.Node{HostName: "vpn-kr-1", IP: "1.1.1.3"}
+	m.mu.Lock()
+	m.blacklist[target.HostName] = state.BlacklistEntry{Reason: "handshake timeout", MarkedAt: "2026-01-01T00:00:00Z"}
+	m.mu.Unlock()
+
+	if !m.defaultSlot.hasEligibleCandidate([]*node.Node{target}) {
+		t.Fatal("fixed mode must keep its locked target eligible for retry")
+	}
+	if !m.defaultSlot.isFixedNode(target) {
+		t.Fatal("target should still be recognized as the fixed node")
+	}
+}
+
+func TestSlotReportsNoCandidatesForRouteMode(t *testing.T) {
+	m := testManager(t, "country", "GB", "")
+	m.setCandidatePool([]*node.Node{{HostName: "vpn-jp-1", IP: "1.1.1.1", CountryShort: "JP"}})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		m.defaultSlot.run(ctx)
+		close(done)
+	}()
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		snap := m.Snapshot()
+		if snap.State == string(StateDrifting) {
+			if snap.Detail != "no candidates for country: GB" {
+				t.Fatalf("drifting detail = %q, want country-specific detail", snap.Detail)
+			}
+			cancel()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("slot did not stop after cancellation")
+			}
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	<-done
+	t.Fatalf("slot did not report missing country candidates: %+v", m.Snapshot())
+}
+
 func TestUpdateRouteGroupConcurrentDisableEnableConverges(t *testing.T) {
 	m := New(config.Config{DataDir: t.TempDir(), NetworkMode: "host", RouteMode: "auto"})
 	ctx, cancel := context.WithCancel(context.Background())

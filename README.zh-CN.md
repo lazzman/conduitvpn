@@ -197,6 +197,8 @@ docker run -d --name conduitvpn \
 
 `VPNGATE_API_URL` 仍是官方完整 API 地址；每轮刷新会并发拉取官方源与全部已配置镜像，并按 IP 去重聚合（同 IP 优先保留更高分及靠前来源的记录）。默认开启 `VPNGATE_BUILTIN_MIRRORS=true`，会自动额外并发聚合内置的公开 VPNGate CSV 镜像与从 `https://www.vpngate.net/en/sites.aspx` 动态发现的官方镜像站（缓存 30 分钟）；设为 `false` 可关闭内置源、仅使用 `VPNGATE_API_URL` 与手动配置的镜像。对于之前已验证存活的历史节点，会在 `NODE_HISTORY_TTL_SECONDS`（默认 `21600`，即 6 小时；设为 `0` 关闭）窗口内跨轮次增量保留并参与复测，失效或已拉黑的历史节点会被淘汰，最终候选池总数仍受 `MAX_SCAN_ROWS` 上限约束。镜像保存为 `scheme://[userinfo@]host[:port]`，请求时统一追加 `scheme://[userinfo@]host[:port]/api/iphone/`，其中 userinfo 会作为 HTTP Basic Auth 凭据。禁止 HTTP 重定向。保存的凭据仅保存在 `vpngate_sources.json`（权限 `0600`）中，并会从 API 响应、设置界面、日志和尝试明细中剥离。对未带凭据的同源地址直接保存会保留已有凭据；重新粘贴完整带凭据 URL 可更新凭据，删除该节点源后保存可移除凭据。只有 HTTP 200 且成功解析出至少一个有效节点的来源才算成功；整轮全部源失败时不会中断当前隧道，也不会覆盖旧候选缓存。周期刷新使用 `FETCH_INTERVAL_SECONDS`，手动刷新和保存配置会在进行中的刷新期间合并为下一轮请求。
 
+TCP 测速成功只记录 `last_tcp_reachable_at`，不代表 VPN 健康。只有隧道健康检查成功才写入 `last_tunnel_verified_at`；旧版 `last_alive_at` 保持可读，但不会自动升级为真实隧道验证记录，旧节点需经过真实隧道检查才能获得此优先级。旧 UDP 时间戳仅可在历史窗口剩余期限内临时保留候选，不会获得已验证排序优势；裁剪到 `MAX_SCAN_ROWS` 前优先考虑近期真实验证节点，并继续保护当前及固定目标。国家与固定节点筛选、非机房优先和永久黑名单行为保持不变。
+
 CSV 解析器兼容 UTF-8 BOM、表头前的元数据，以及 `Hostname`、`DDNS_HostName` 等常见列名变体；缺失主机名时会回退到已校验的节点 IP。拉取时会显式关闭 gzip 协商，以避开部分旧 IIS 镜像声明压缩但返回异常正文的问题。对于响应较慢的镜像，可将 `FETCH_TIMEOUT_SECONDS` 调高（例如 `120`）；这些兼容处理无需额外配置。
 
 镜像列表保存于数据目录中的 `vpngate_sources.json`（权限 `0600`）。来源运行状态仅保存在内存，可通过以下认证接口查看：

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -331,6 +332,11 @@ func TestRefreshRetainsAliveHistoryAndEvictsDeadOrExpired(t *testing.T) {
 	if len(got1) != 4 {
 		t.Fatalf("round 1 nodes = %d, want 4", len(got1))
 	}
+	// TCP reachability is not VPN health. Mark node-a alive through the same
+	// path used after a successful tunnel probe so the history test exercises
+	// real health evidence.
+	verifiedAt := now.Format(time.RFC3339)
+	m.markNodeAlive(&node.Node{HostName: "node-a", IP: "8.8.8.8"})
 	m.markBlacklisted(&node.Node{HostName: "node-c", IP: "9.9.9.9"}, "probe failed")
 
 	// Round 2 (1 hour later): node-a stays alive, node-b dies on re-benchmark,
@@ -352,7 +358,7 @@ func TestRefreshRetainsAliveHistoryAndEvictsDeadOrExpired(t *testing.T) {
 	if len(got2) != 2 || hosts2["node-a"] == nil || hosts2["node-e"] == nil {
 		t.Fatalf("round 2 nodes = %#v, want only node-a and node-e", got2)
 	}
-	if hosts2["node-a"].LatencyMS != 25 || hosts2["node-a"].LastAliveAt != now.Format(time.RFC3339) {
+	if hosts2["node-a"].LatencyMS != 25 || hosts2["node-a"].LastTunnelVerifiedAt != verifiedAt {
 		t.Fatalf("retained node-a not updated: %+v", hosts2["node-a"])
 	}
 
@@ -484,7 +490,7 @@ func TestRefreshRetainsVerifiedUDPHistoryAndProtectedCurrentNode(t *testing.T) {
 	if len(got) != 3 || byHost["udp-verified"] == nil || byHost["active-node"] == nil || byHost["fresh-node"] == nil {
 		t.Fatalf("nodes = %#v, want fresh-node + udp-verified + active-node", got)
 	}
-	// udp-verified must not extend LastAliveAt on TCP timeout, so it expires after TTL.
+	// udp-verified must not extend its tunnel health timestamp on TCP timeout, so it expires after TTL.
 	now = now.Add(5 * time.Hour) // 7h since markNodeAlive
 	gotExpired := m.refreshNodes(context.Background(), false)
 	byHost = make(map[string]*node.Node, len(gotExpired))
@@ -551,6 +557,116 @@ func TestForegroundRefreshDoesNotLeaveConnectedStateFetching(t *testing.T) {
 	}
 	if snap := m.Snapshot(); snap.State != string(StateConnected) {
 		t.Fatalf("foreground refresh changed connected state: %+v", snap)
+	}
+}
+
+func TestRefreshDoesNotMarkTCPBenchmarkAsTunnelAlive(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(managerTestVPNGateCSVRows([]testCSVRow{{host: "tcp-only", ip: "8.8.8.8", score: 9000, proto: "tcp"}}))
+	}))
+	defer server.Close()
+
+	m := managerSourceTestConfig(t, server.URL)
+	m.benchRunner = func(_ context.Context, nodes []*node.Node, _ int, _ time.Duration) {
+		for _, n := range nodes {
+			n.Tested = true
+			n.LatencyMS = 7
+		}
+	}
+
+	got := m.refreshNodes(context.Background(), false)
+	if len(got) != 1 {
+		t.Fatalf("nodes = %#v, want one node", got)
+	}
+	if !got[0].Tested || got[0].LatencyMS != 7 {
+		t.Fatalf("TCP benchmark result was lost: %+v", got[0])
+	}
+	if got[0].LastAliveAt != "" {
+		t.Fatalf("TCP benchmark must not set LastAliveAt: %q", got[0].LastAliveAt)
+	}
+	if got[0].LastTunnelVerifiedAt != "" {
+		t.Fatalf("TCP benchmark must not set LastTunnelVerifiedAt: %q", got[0].LastTunnelVerifiedAt)
+	}
+	if got[0].LastTCPReachableAt == "" {
+		t.Fatal("successful TCP benchmark must record endpoint reachability")
+	}
+}
+
+func TestLegacyTCPAliveTimestampDoesNotOverrideVerifiedTunnel(test *testing.T) {
+	now := time.Date(2026, 12, 23, 4, 0, 0, 0, time.UTC)
+	manager := testManager(test, "auto", "", "")
+	manager.nowFunc = func() time.Time { return now }
+
+	legacyJSON := fmt.Sprintf(`[
+		{"host_name":"tcp-only-legacy","ip":"8.8.8.8","score":10000,"remote_host":"8.8.8.8","remote_port":443,"remote_proto":"tcp","tested":true,"latency_ms":5,"last_alive_at":%q},
+		{"host_name":"verified-udp","ip":"1.1.1.1","score":1,"remote_host":"1.1.1.1","remote_port":1194,"remote_proto":"udp","tested":true,"latency_ms":0,"last_seen_at":%q,"last_tunnel_verified_at":%q}
+	]`,
+		now.Add(-time.Minute).Format(time.RFC3339),
+		now.Add(-10*time.Minute).Format(time.RFC3339),
+		now.Add(-2*time.Minute).Format(time.RFC3339),
+	)
+	if err := os.WriteFile(manager.store.NodesPath(), []byte(legacyJSON), 0o600); err != nil {
+		test.Fatal(err)
+	}
+	restored, err := manager.store.LoadNodes()
+	if err != nil {
+		test.Fatal(err)
+	}
+	if restored[0].LastAliveAt == "" || restored[0].LastTunnelVerifiedAt != "" {
+		test.Fatalf("legacy record not distinguished from a tunnel verification: %+v", restored[0])
+	}
+	got := manager.selectCandidates(restored)
+	if got[0].HostName != "verified-udp" {
+		test.Fatalf("legacy TCP benchmark was ranked as tunnel health: order starts with %s", got[0].HostName)
+	}
+}
+
+func TestRefreshKeepsVerifiedHistoryInsideFullCandidateLimit(test *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(managerTestVPNGateCSVRows([]testCSVRow{
+			{host: "fresh-a", ip: "4.2.2.1", score: 9000, proto: "tcp"},
+			{host: "fresh-b", ip: "4.2.2.2", score: 8000, proto: "tcp"},
+		}))
+	}))
+	defer server.Close()
+
+	now := time.Date(2026, 12, 23, 4, 0, 0, 0, time.UTC)
+	manager := managerSourceTestConfig(test, server.URL)
+	manager.cfg.MaxScanRows = 2
+	manager.purityLookup = nil
+	manager.nowFunc = func() time.Time { return now }
+	manager.setCandidatePool([]*node.Node{{
+		HostName: "verified-spare", IP: "8.8.8.8", Score: 1,
+		RemoteHost: "8.8.8.8", RemotePort: 1194, RemoteProto: "udp",
+		ConfigText:           "client\ndev tun\nproto udp\nremote 8.8.8.8 1194 udp\n",
+		Tested:               true,
+		LatencyMS:            5,
+		LastSeenAt:           now.Add(-time.Minute).Format(time.RFC3339),
+		LastTunnelVerifiedAt: now.Add(-2 * time.Minute).Format(time.RFC3339),
+	}})
+	manager.benchRunner = func(_ context.Context, nodes []*node.Node, _ int, _ time.Duration) {
+		for _, candidate := range nodes {
+			candidate.Tested = true
+			if candidate.HostName != "verified-spare" {
+				candidate.LatencyMS = 10
+			}
+		}
+	}
+
+	got := manager.refreshNodes(context.Background(), false)
+	if len(got) != 2 {
+		test.Fatalf("candidate count = %d, want MaxScanRows=2: %#v", len(got), got)
+	}
+	hosts := make(map[string]bool, len(got))
+	for _, candidate := range got {
+		hosts[candidate.HostName] = true
+	}
+	if !hosts["verified-spare"] || !hosts["fresh-a"] || hosts["fresh-b"] {
+		test.Fatalf("bounded refreshed candidates = %#v, want verified-spare + highest-ranked fresh-a", hosts)
+	}
+	selected := manager.selectCandidates(got)
+	if selected[0].HostName != "verified-spare" || selected[0].LastTunnelVerifiedAt != now.Add(-2*time.Minute).Format(time.RFC3339) {
+		test.Fatalf("verified spare was not first or its health was overwritten by TCP benchmark: %+v", selected[0])
 	}
 }
 
@@ -867,6 +983,28 @@ func TestSelectCandidatesAuto(t *testing.T) {
 	got := m.selectCandidates(fakeNodes())
 	if len(got) != 4 {
 		t.Fatalf("auto mode should keep all nodes, got %d", len(got))
+	}
+}
+
+func TestSelectCandidatesPrefersRecentlyVerifiedTunnel(t *testing.T) {
+	now := time.Date(2026, 12, 23, 4, 0, 0, 0, time.UTC)
+	m := testManager(t, "auto", "", "")
+	m.nowFunc = func() time.Time { return now }
+	nodes := []*node.Node{
+		{HostName: "tcp-only-high-score", IP: "1.1.1.1", Score: 10000, Tested: true, LatencyMS: 3},
+		{HostName: "verified-old", IP: "1.1.1.2", Score: 9000, LastTunnelVerifiedAt: now.Add(-30 * time.Minute).Format(time.RFC3339)},
+		{HostName: "verified-recent", IP: "1.1.1.3", Score: 1, LastTunnelVerifiedAt: now.Add(-time.Minute).Format(time.RFC3339)},
+	}
+
+	got := m.selectCandidates(nodes)
+	if len(got) != len(nodes) {
+		t.Fatalf("candidate count = %d, want %d", len(got), len(nodes))
+	}
+	want := []string{"verified-recent", "verified-old", "tcp-only-high-score"}
+	for i, host := range want {
+		if got[i].HostName != host {
+			t.Fatalf("candidate order = [%s, %s, %s], want %v", got[0].HostName, got[1].HostName, got[2].HostName, want)
+		}
 	}
 }
 

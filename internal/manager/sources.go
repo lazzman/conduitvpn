@@ -513,10 +513,10 @@ type sourceFetchResult struct {
 }
 
 type retainedCandidate struct {
-	node        *node.Node
-	protected   bool
-	prevAliveAt time.Time
-	prevTCPOk   bool
+	node               *node.Node
+	protected          bool
+	prevAliveAt        time.Time
+	prevTunnelVerified time.Time
 }
 
 func (m *Manager) refreshNodes(ctx context.Context, foreground bool) []*node.Node {
@@ -576,7 +576,7 @@ func (m *Manager) refreshNodes(ctx context.Context, foreground bool) []*node.Nod
 	existing := m.existingNodesForMerge()
 	existingByKey := indexNodesByDedupKey(existing)
 	fresh, freshKeys := mergeFetchedNodes(fetchedSets, existingByKey, nowStr)
-	fresh = node.SortByScore(fresh)
+	fresh = m.preferProtectedNodes(m.preferRecentlyVerified(node.SortByScore(fresh)))
 	if m.cfg.MaxScanRows > 0 && len(fresh) > m.cfg.MaxScanRows {
 		fresh = fresh[:m.cfg.MaxScanRows]
 		freshKeys = indexNodeKeys(fresh)
@@ -586,8 +586,9 @@ func (m *Manager) refreshNodes(ctx context.Context, foreground bool) []*node.Nod
 	retained := m.collectRetainedHistory(existing, freshKeys, now, ttl)
 	if m.cfg.MaxScanRows > 0 {
 		if len(fresh) >= m.cfg.MaxScanRows {
-			retained = filterProtectedRetained(retained)
-		} else if len(retained) > m.cfg.MaxScanRows {
+			retained = filterPreferredRetained(retained)
+		}
+		if len(retained) > m.cfg.MaxScanRows {
 			retained = retained[:m.cfg.MaxScanRows]
 		}
 	}
@@ -611,15 +612,14 @@ func (m *Manager) refreshNodes(ctx context.Context, foreground bool) []*node.Nod
 	if ctx.Err() != nil {
 		return m.fallbackCachedNodes(ctx, attempts, false)
 	}
-
 	for _, n := range toBench {
 		if n != nil && n.Tested && n.LatencyMS > 0 {
-			n.LastAliveAt = nowStr
+			n.LastTCPReachableAt = nowStr
 		}
 	}
 
 	keptRetained := selectAliveRetained(retained, now, ttl)
-	candidates, retainedCount := assembleCandidatePool(fresh, keptRetained, m.cfg.MaxScanRows)
+	candidates, retainedCount := m.assembleCandidatePool(fresh, keptRetained, m.cfg.MaxScanRows, now, ttl)
 
 	if err := m.store.SaveNodes(candidates); err != nil {
 		logx.Warn("save nodes failed", "err", err)
@@ -786,8 +786,10 @@ func mergeFetchedNodes(sets [][]*node.Node, existingByKey map[string]*node.Node,
 	for _, key := range order {
 		n := byKey[key]
 		n.LastSeenAt = nowStr
-		if old, ok := existingByKey[key]; ok && old != nil && old.LastAliveAt != "" {
+		if old, ok := existingByKey[key]; ok && old != nil {
 			n.LastAliveAt = old.LastAliveAt
+			n.LastTunnelVerifiedAt = old.LastTunnelVerifiedAt
+			n.LastTCPReachableAt = old.LastTCPReachableAt
 		}
 		merged = append(merged, n)
 		keys[key] = struct{}{}
@@ -821,17 +823,31 @@ func (m *Manager) collectRetainedHistory(existing []*node.Node, freshKeys map[st
 		}
 
 		aliveAt, hasAliveAt := parseNodeTime(old.LastAliveAt)
+		tunnelVerifiedAt, hasTunnelVerifiedAt := recentTunnelVerifiedAt(old, now, ttl)
 		seenAt, hasSeenAt := parseNodeTime(old.LastSeenAt)
 		if !protected {
-			// Only retain nodes that have prior liveness evidence (either
-			// LastAliveAt from benchmark/tunnel health, or legacy nodes.json
-			// entries with a positive benchmark latency).
-			hasLiveness := hasAliveAt || (old.Tested && old.LatencyMS > 0)
+			// Retain nodes with prior evidence, but keep TCP reachability and
+			// real tunnel health separate: legacy LastAliveAt can only act as
+			// an eviction timestamp and never proves tunnel verification.
+			tcpReachableAt, hasTCPReachableAt := parseNodeTime(old.LastTCPReachableAt)
+			if !hasTCPReachableAt && old.Tested && old.LatencyMS > 0 {
+				tcpReachableAt, hasTCPReachableAt = aliveAt, hasAliveAt
+			}
+			hasTCPHistory := hasTCPReachableAt || (old.Tested && old.LatencyMS > 0)
+			hasLiveness := hasTunnelVerifiedAt || hasAliveAt || hasTCPHistory
 			if !hasLiveness {
 				continue
 			}
-			refTime := aliveAt
-			hasRef := hasAliveAt
+			refTime := tcpReachableAt
+			hasRef := hasTCPReachableAt
+			if hasTunnelVerifiedAt {
+				refTime = tunnelVerifiedAt
+				hasRef = true
+			}
+			if !hasRef && hasAliveAt {
+				refTime = aliveAt
+				hasRef = true
+			}
 			if !hasRef && hasSeenAt {
 				refTime = seenAt
 				hasRef = true
@@ -841,21 +857,28 @@ func (m *Manager) collectRetainedHistory(existing []*node.Node, freshKeys map[st
 			}
 		}
 
-		prevTCPOk := old.Tested && old.LatencyMS > 0
 		cloned := cloneNode(old)
 		cloned.Tested = false
 		cloned.LatencyMS = 0
 		retained = append(retained, retainedCandidate{
-			node:        cloned,
-			protected:   protected,
-			prevAliveAt: aliveAt,
-			prevTCPOk:   prevTCPOk,
+			node:               cloned,
+			protected:          protected,
+			prevAliveAt:        aliveAt,
+			prevTunnelVerified: tunnelVerifiedAt,
 		})
 	}
 
 	sort.SliceStable(retained, func(i, j int) bool {
 		if retained[i].protected != retained[j].protected {
 			return retained[i].protected
+		}
+		iVerified := !retained[i].prevTunnelVerified.IsZero()
+		jVerified := !retained[j].prevTunnelVerified.IsZero()
+		if iVerified != jVerified {
+			return iVerified
+		}
+		if iVerified && !retained[i].prevTunnelVerified.Equal(retained[j].prevTunnelVerified) {
+			return retained[i].prevTunnelVerified.After(retained[j].prevTunnelVerified)
 		}
 		if !retained[i].prevAliveAt.Equal(retained[j].prevAliveAt) {
 			return retained[i].prevAliveAt.After(retained[j].prevAliveAt)
@@ -865,10 +888,10 @@ func (m *Manager) collectRetainedHistory(existing []*node.Node, freshKeys map[st
 	return retained
 }
 
-func filterProtectedRetained(items []retainedCandidate) []retainedCandidate {
-	var out []retainedCandidate
+func filterPreferredRetained(items []retainedCandidate) []retainedCandidate {
+	out := make([]retainedCandidate, 0, len(items))
 	for _, item := range items {
-		if item.protected {
+		if item.protected || !item.prevTunnelVerified.IsZero() {
 			out = append(out, item)
 		}
 	}
@@ -890,11 +913,11 @@ func selectAliveRetained(items []retainedCandidate, now time.Time, ttl time.Dura
 			kept = append(kept, item)
 			continue
 		}
-		// Benchmark uses TCP dials, so pure UDP nodes that were previously
-		// verified via real tunnel health checks (and not TCP benchmark)
-		// cannot be proven dead by TCP timeout alone. Keep them until
-		// LastAliveAt expires without extending it.
-		if !item.prevTCPOk && isUDPProto(n.RemoteProto) && !item.prevAliveAt.IsZero() && now.Sub(item.prevAliveAt) <= ttl {
+		graceAt := item.prevTunnelVerified
+		if graceAt.IsZero() {
+			graceAt = item.prevAliveAt
+		}
+		if isUDPProto(n.RemoteProto) && ttl > 0 && !graceAt.IsZero() && !graceAt.After(now) && now.Sub(graceAt) <= ttl {
 			kept = append(kept, item)
 		}
 	}
@@ -910,6 +933,9 @@ func selectAliveRetained(items []retainedCandidate, now time.Time, ttl time.Dura
 		if iReachable && kept[i].node.LatencyMS != kept[j].node.LatencyMS {
 			return kept[i].node.LatencyMS < kept[j].node.LatencyMS
 		}
+		if !kept[i].prevTunnelVerified.Equal(kept[j].prevTunnelVerified) {
+			return kept[i].prevTunnelVerified.After(kept[j].prevTunnelVerified)
+		}
 		if !kept[i].prevAliveAt.Equal(kept[j].prevAliveAt) {
 			return kept[i].prevAliveAt.After(kept[j].prevAliveAt)
 		}
@@ -918,46 +944,76 @@ func selectAliveRetained(items []retainedCandidate, now time.Time, ttl time.Dura
 	return kept
 }
 
-func assembleCandidatePool(fresh []*node.Node, retained []retainedCandidate, maxRows int) ([]*node.Node, int) {
-	var protected []*node.Node
-	var regularRetained []*node.Node
-	for _, item := range retained {
-		if item.protected {
-			protected = append(protected, item.node)
+func (manager *Manager) preferProtectedNodes(nodes []*node.Node) []*node.Node {
+	protected := make([]*node.Node, 0, len(nodes))
+	remaining := make([]*node.Node, 0, len(nodes))
+	for _, candidate := range nodes {
+		if manager.isProtectedNode(candidate) {
+			protected = append(protected, candidate)
 		} else {
-			regularRetained = append(regularRetained, item.node)
+			remaining = append(remaining, candidate)
 		}
 	}
+	return append(protected, remaining...)
+}
 
-	if maxRows <= 0 {
-		out := make([]*node.Node, 0, len(fresh)+len(protected)+len(regularRetained))
-		out = append(out, protected...)
-		out = append(out, fresh...)
-		out = append(out, regularRetained...)
-		return node.SortByScore(out), len(protected) + len(regularRetained)
+func (manager *Manager) assembleCandidatePool(fresh []*node.Node, retained []retainedCandidate, maxRows int, now time.Time, ttl time.Duration) ([]*node.Node, int) {
+	type poolCandidate struct {
+		node       *node.Node
+		protected  bool
+		retained   bool
+		verifiedAt time.Time
 	}
-
-	out := make([]*node.Node, 0, maxRows)
+	pool := make([]poolCandidate, 0, len(fresh)+len(retained))
+	for _, candidate := range fresh {
+		if candidate != nil {
+			protected := manager.isProtectedNode(candidate)
+			var verifiedAt time.Time
+			if protected || !manager.isBlacklisted(candidate) {
+				verifiedAt, _ = recentTunnelVerifiedAt(candidate, now, ttl)
+			}
+			pool = append(pool, poolCandidate{node: candidate, protected: protected, verifiedAt: verifiedAt})
+		}
+	}
+	for _, item := range retained {
+		if item.node != nil {
+			var verifiedAt time.Time
+			if item.protected || !manager.isBlacklisted(item.node) {
+				verifiedAt, _ = recentTunnelVerifiedAt(item.node, now, ttl)
+			}
+			pool = append(pool, poolCandidate{node: item.node, protected: item.protected, retained: true, verifiedAt: verifiedAt})
+		}
+	}
+	sort.SliceStable(pool, func(leftIndex, rightIndex int) bool {
+		if pool[leftIndex].protected != pool[rightIndex].protected {
+			return pool[leftIndex].protected
+		}
+		if pool[leftIndex].protected {
+			return false
+		}
+		iVerified := !pool[leftIndex].verifiedAt.IsZero()
+		jVerified := !pool[rightIndex].verifiedAt.IsZero()
+		if iVerified != jVerified {
+			return iVerified
+		}
+		if iVerified && !pool[leftIndex].verifiedAt.Equal(pool[rightIndex].verifiedAt) {
+			return pool[leftIndex].verifiedAt.After(pool[rightIndex].verifiedAt)
+		}
+		if pool[leftIndex].retained != pool[rightIndex].retained {
+			return !pool[leftIndex].retained
+		}
+		return false
+	})
+	if maxRows > 0 && len(pool) > maxRows {
+		pool = pool[:maxRows]
+	}
+	out := make([]*node.Node, 0, len(pool))
 	retainedCount := 0
-	for _, n := range protected {
-		if len(out) >= maxRows {
-			break
+	for _, candidate := range pool {
+		out = append(out, candidate.node)
+		if candidate.retained {
+			retainedCount++
 		}
-		out = append(out, n)
-		retainedCount++
-	}
-	for _, n := range fresh {
-		if len(out) >= maxRows {
-			break
-		}
-		out = append(out, n)
-	}
-	for _, n := range regularRetained {
-		if len(out) >= maxRows {
-			break
-		}
-		out = append(out, n)
-		retainedCount++
 	}
 	return node.SortByScore(out), retainedCount
 }
@@ -1043,6 +1099,20 @@ func parseNodeTime(value string) (time.Time, bool) {
 	return t, true
 }
 
+func recentTunnelVerifiedAt(candidate *node.Node, now time.Time, ttl time.Duration) (time.Time, bool) {
+	if candidate == nil || ttl <= 0 {
+		return time.Time{}, false
+	}
+	verifiedAt, ok := parseNodeTime(candidate.LastTunnelVerifiedAt)
+	if !ok {
+		return time.Time{}, false
+	}
+	if verifiedAt.After(now) || now.Sub(verifiedAt) > ttl {
+		return time.Time{}, false
+	}
+	return verifiedAt, true
+}
+
 func (m *Manager) now() time.Time {
 	if m.nowFunc != nil {
 		return m.nowFunc()
@@ -1085,6 +1155,7 @@ func (m *Manager) markNodeAlive(n *node.Node) {
 		if slot.current != nil && isSameNode(slot.current, n) {
 			c := cloneNode(slot.current)
 			c.LastAliveAt = nowStr
+			c.LastTunnelVerifiedAt = nowStr
 			slot.current = c
 		}
 		slot.mu.Unlock()
@@ -1098,6 +1169,7 @@ func (m *Manager) markNodeAlive(n *node.Node) {
 		if item != nil && nodeDedupKey(item) == key {
 			c := cloneNode(item)
 			c.LastAliveAt = nowStr
+			c.LastTunnelVerifiedAt = nowStr
 			next[i] = c
 			updated = true
 		} else {
