@@ -30,6 +30,9 @@ var (
 	ErrRouteGroupLimit          = errors.New("route group limit reached")
 	ErrCannotDeleteDefaultGroup = errors.New("default route group cannot be deleted")
 	ErrRouteGroupInUse          = errors.New("route group is still bound to active proxy ports")
+	ErrRouteGroupFixed          = errors.New("fixed route group cannot switch to another node")
+	ErrRouteGroupDisabled       = errors.New("route group is disabled")
+	ErrNoAlternativeNode        = errors.New("no alternative candidate node available")
 	ErrManagerShuttingDown      = errors.New("manager is shutting down")
 )
 
@@ -71,6 +74,7 @@ type tunnelSlot struct {
 	stateDetail string
 	current     *node.Node
 	target      *node.Node
+	rotateFrom  string
 
 	// tun is owned exclusively by the slot's supervisor goroutine (or tests).
 	tun *tunnel.Tunnel
@@ -193,6 +197,20 @@ func (s *tunnelSlot) clearTarget() {
 	s.mu.Lock()
 	s.target = nil
 	s.mu.Unlock()
+}
+
+func (s *tunnelSlot) setRotateFrom(host string) {
+	s.mu.Lock()
+	s.rotateFrom = strings.TrimSpace(host)
+	s.mu.Unlock()
+}
+
+func (s *tunnelSlot) takeRotateFrom() string {
+	s.mu.Lock()
+	host := s.rotateFrom
+	s.rotateFrom = ""
+	s.mu.Unlock()
+	return host
 }
 
 func (s *tunnelSlot) liveTunnel() bool {
@@ -517,9 +535,28 @@ func (s *tunnelSlot) run(ctx context.Context) {
 	}
 }
 
+func deprioritizeHost(nodes []*node.Node, host string) []*node.Node {
+	if host == "" || len(nodes) <= 1 {
+		return nodes
+	}
+	out := make([]*node.Node, 0, len(nodes))
+	var deferred []*node.Node
+	for _, n := range nodes {
+		if n != nil && n.HostName == host {
+			deferred = append(deferred, n)
+		} else if n != nil {
+			out = append(out, n)
+		}
+	}
+	return append(out, deferred...)
+}
+
 func (s *tunnelSlot) connectLoop(ctx context.Context, nodes []*node.Node) error {
 	keepOnExhaust := s.liveTunnel()
 	attempted := make(map[string]bool)
+	if rotateHost := s.takeRotateFrom(); rotateHost != "" {
+		nodes = deprioritizeHost(nodes, rotateHost)
+	}
 	for {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -549,7 +586,7 @@ func (s *tunnelSlot) connectLoop(ctx context.Context, nodes []*node.Node) error 
 					if !ok {
 						return errModeChanged
 					}
-					nodes = next
+					nodes = deprioritizeHost(next, s.takeRotateFrom())
 					keepOnExhaust = true
 					attempted = make(map[string]bool)
 					logx.Info("route mode changed; re-evaluating candidates", "group", s.id)
@@ -601,7 +638,7 @@ func (s *tunnelSlot) connectLoop(ctx context.Context, nodes []*node.Node) error 
 						if !ok {
 							return errModeChanged
 						}
-						nodes = next
+						nodes = deprioritizeHost(next, s.takeRotateFrom())
 						keepOnExhaust = true
 						attempted = make(map[string]bool)
 						logx.Info("route mode changed; re-evaluating candidates", "group", s.id)
@@ -642,7 +679,7 @@ func (s *tunnelSlot) connectLoop(ctx context.Context, nodes []*node.Node) error 
 			if !ok {
 				return errModeChanged
 			}
-			nodes = next
+			nodes = deprioritizeHost(next, s.takeRotateFrom())
 			keepOnExhaust = true
 			attempted = make(map[string]bool)
 			logx.Info("route mode changed; re-evaluating candidates", "group", s.id)
@@ -847,6 +884,20 @@ func (s *tunnelSlot) cachedCandidates() ([]*node.Node, bool) {
 	return s.selectCandidates(cached), true
 }
 
+func (s *tunnelSlot) eligibleCandidates(nodes []*node.Node) []*node.Node {
+	candidates := s.selectCandidates(nodes)
+	eligible := make([]*node.Node, 0, len(candidates))
+	for _, n := range candidates {
+		if n == nil {
+			continue
+		}
+		if !s.mgr.isBlacklisted(n) || s.isFixedNode(n) {
+			eligible = append(eligible, n)
+		}
+	}
+	return eligible
+}
+
 func (s *tunnelSlot) updateDemoCurrent(nodes []*node.Node) {
 	if !s.isEnabled() {
 		s.mu.Lock()
@@ -867,13 +918,32 @@ func (s *tunnelSlot) updateDemoCurrent(nodes []*node.Node) {
 		s.mu.Unlock()
 		return
 	}
+	eligible := s.eligibleCandidates(nodes)
+	if len(eligible) == 0 {
+		s.mu.Lock()
+		s.current = nil
+		s.target = nil
+		s.state = StateDrifting
+		s.stateDetail = "all candidates blacklisted"
+		s.mu.Unlock()
+		return
+	}
+	chosen := eligible[0]
+	if cur := s.currentNode(); cur != nil {
+		for _, cand := range eligible {
+			if cand.HostName == cur.HostName {
+				chosen = cand
+				break
+			}
+		}
+	}
 	s.mu.Lock()
-	s.current = cloneNode(candidates[0])
+	s.current = cloneNode(chosen)
 	s.target = nil
 	s.state = StateConnected
-	s.stateDetail = candidates[0].HostName
+	s.stateDetail = chosen.HostName
 	s.mu.Unlock()
-	logx.Info("state", "group", s.id, "state", string(StateConnected), "detail", candidates[0].HostName)
+	logx.Info("state", "group", s.id, "state", string(StateConnected), "detail", chosen.HostName)
 }
 
 func normalizeAndValidateRouteGroup(rg state.RouteGroup, allowEmptyID bool) (state.RouteGroup, error) {

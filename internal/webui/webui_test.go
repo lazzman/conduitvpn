@@ -609,7 +609,7 @@ func TestEmbeddedNodePurityUI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"filter-country", "filter-source", "filter-attr", "nodes.source", "nodes.attrs", "nodes.postal"} {
+	for _, want := range []string{"filter-country", "filter-source", "filter-attr", "nodes.sourceRisk", "nodes.hostIp", "nodes.metricLegend"} {
 		if !strings.Contains(string(page), want) {
 			t.Fatalf("index.html missing %q", want)
 		}
@@ -1049,5 +1049,66 @@ func TestSSEStateIncludesEmptyInboundsArray(t *testing.T) {
 	s.api.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/api/state", nil))
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"network_mode":"host"`) {
 		t.Fatalf("GET /api/state missing network_mode: %d %s", w.Code, w.Body.String())
+	}
+}
+
+func TestOperatorSwitchBlacklistAndRestoreAPI(t *testing.T) {
+	cfg := config.Load()
+	cfg.Demo = true
+	cfg.DataDir = t.TempDir()
+	st := state.NewStore(cfg.DataDir)
+	mgr := manager.NewDemo(cfg)
+	s := New(cfg, st, mgr)
+
+	// Switch node on default route group.
+	wSwitch := httptest.NewRecorder()
+	s.api.ServeHTTP(wSwitch, httptest.NewRequest(http.MethodPost, "/api/route-groups/default/switch", nil))
+	if wSwitch.Code != http.StatusOK {
+		t.Fatalf("POST switch = %d %s", wSwitch.Code, wSwitch.Body.String())
+	}
+	var switched map[string]any
+	if err := json.Unmarshal(wSwitch.Body.Bytes(), &switched); err != nil {
+		t.Fatal(err)
+	}
+	curMap, _ := switched["current_node"].(map[string]any)
+	host, _ := curMap["host_name"].(string)
+	if host == "" || host == "demo-tokyo-01" {
+		t.Fatalf("expected rotated host, got %q", host)
+	}
+
+	// Manually blacklist that host via POST /api/blacklist.
+	wBL := httptest.NewRecorder()
+	s.api.ServeHTTP(wBL, httptest.NewRequest(http.MethodPost, "/api/blacklist", bytes.NewBufferString(`{"host":"`+host+`","reason":"manual"}`)))
+	if wBL.Code != http.StatusOK || !strings.Contains(wBL.Body.String(), `"blacklist_count":1`) {
+		t.Fatalf("POST blacklist = %d %s", wBL.Code, wBL.Body.String())
+	}
+
+	// Restore single host via POST /api/actions/restore-blacklist-node.
+	wRestore := httptest.NewRecorder()
+	s.api.ServeHTTP(wRestore, httptest.NewRequest(http.MethodPost, "/api/actions/restore-blacklist-node", bytes.NewBufferString(`{"host":"`+host+`"}`)))
+	if wRestore.Code != http.StatusOK || !strings.Contains(wRestore.Body.String(), `"restored":true`) {
+		t.Fatalf("POST restore-blacklist-node = %d %s", wRestore.Code, wRestore.Body.String())
+	}
+
+	// Verify embedded UI contains new workspace, logout, health banner, popover, and help elements.
+	page, err := staticFS.ReadFile("static/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		`id="btn-logout"`,
+		`id="workspace-group-bar"`,
+		`id="btn-switch-node"`,
+		`id="btn-blacklist-current"`,
+		`id="health-banner"`,
+		`id="status-popover"`,
+		`id="quick-route-drawer"`,
+		`id="help-dialog"`,
+		`id="btn-copy-log"`,
+		`class="skip-link"`,
+	} {
+		if !strings.Contains(string(page), want) {
+			t.Fatalf("index.html missing %q", want)
+		}
 	}
 }

@@ -15,19 +15,21 @@
 <link rel="stylesheet" href="./styles.css?v=__VER__">
 </head>
 <body>
+<a class="skip-link" href="#main-workspace" data-i18n="workspace.skipToMain">Skip to workspace</a>
 <header class="topbar">
+  <div class="topbar-inner">
   <div class="brand"><div class="brand-mark" aria-hidden="true"><img src="./brand-mark.png?v=__VER__" alt=""></div><div class="brand-text"><span class="brand-name">CONDUITVPN</span><span class="brand-sub">VPN GATEWAY</span></div></div>
   <div class="topbar-right">
-    <div class="language-menu-wrap" data-language-control>
-      <button class="btn btn-ghost btn-icon language-button" type="button" data-language-button title="Select language" aria-label="Open language menu" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg></button>
+    <div class="language-menu-wrap topbar-desktop-only" data-language-control>
+      <button class="btn btn-quiet btn-icon language-button" type="button" data-language-button title="Select language" aria-label="Open language menu" aria-haspopup="menu" aria-expanded="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg></button>
       <div class="language-menu" data-language-menu role="menu" hidden>
         <button class="language-option" type="button" role="menuitemradio" data-language="zh-CN" aria-checked="false">简体中文</button>
         <button class="language-option" type="button" role="menuitemradio" data-language="zh-TW" aria-checked="false">繁體中文</button>
         <button class="language-option" type="button" role="menuitemradio" data-language="en" aria-checked="true">English</button>
       </div>
     </div>
-    <div class="theme-menu-wrap" data-theme-control>
-      <button class="btn btn-ghost btn-icon" type="button" data-theme-button title="Theme: System" aria-label="Open theme menu" data-i18n-aria-label="theme.menu" aria-haspopup="menu" aria-expanded="false">
+    <div class="theme-menu-wrap topbar-desktop-only" data-theme-control>
+      <button class="btn btn-quiet btn-icon" type="button" data-theme-button title="Theme: System" aria-label="Open theme menu" data-i18n-aria-label="theme.menu" aria-haspopup="menu" aria-expanded="false">
         <svg data-theme-icon="light" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
         <svg data-theme-icon="dark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
         <svg data-theme-icon="system" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><line x1="8" y1="21" x2="16" y2="21"/><line x1="12" y1="17" x2="12" y2="21"/></svg>
@@ -38,51 +40,86 @@
         <button class="theme-option" type="button" role="menuitemradio" data-theme="light" data-i18n-title="theme.light" data-i18n-aria-label="theme.light" aria-checked="false"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg><span data-i18n="theme.light">Light</span></button>
       </div>
     </div>
-    <button id="btn-sources" class="btn btn-ghost btn-with-icon" type="button" data-i18n-title="sources.open" data-i18n-aria-label="sources.open" title="Configure VPNGate mirrors" aria-label="Configure VPNGate mirrors"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg><span data-i18n="sources.short">Sources</span></button>
+    <button id="btn-sources" class="btn btn-quiet btn-with-icon topbar-desktop-only" type="button" data-i18n-title="sources.open" data-i18n-aria-label="sources.open" title="Configure VPNGate mirrors" aria-label="Configure VPNGate mirrors"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v6c0 1.66 3.58 3 8 3s8-1.34 8-3V5"/><path d="M4 11v6c0 1.66 3.58 3 8 3s8-1.34 8-3v-6"/></svg><span data-i18n="sources.short">Sources</span></button>
+    <button id="btn-help-top" class="btn btn-quiet btn-icon topbar-desktop-only" type="button" data-i18n-title="help.title" data-i18n-aria-label="help.title" title="Keyboard shortcuts &amp; status glossary" aria-label="Keyboard shortcuts &amp; status glossary"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg></button>
     <button id="btn-refresh" class="btn btn-ghost" type="button" data-i18n="action.refresh" data-i18n-title="action.refreshTitle" title="Fetch and benchmark nodes now">Update nodes</button>
-    <button id="status-pill" class="pill pill-idle" type="button" aria-label="Gateway status: IDLE"><span class="dot" aria-hidden="true"></span><span id="status-text" aria-live="polite">IDLE</span></button>
+    <div class="status-pill-wrap">
+      <button id="status-pill" class="pill pill-idle" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="status-popover" aria-label="Gateway status: IDLE"><span class="dot" aria-hidden="true"></span><span id="status-text" aria-live="polite">IDLE</span><svg class="pill-caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg></button>
+      <div id="status-popover" class="status-popover" role="dialog" tabindex="-1" data-i18n-aria-label="health.popoverTitle" aria-label="Gateway health overview" hidden>
+        <div class="status-popover-head">
+          <strong data-i18n="health.popoverTitle">Gateway health overview</strong>
+          <button id="btn-status-popover-close" class="btn btn-quiet btn-icon popover-close-btn" type="button" data-i18n-title="action.close" data-i18n-aria-label="action.close" title="Close" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+        </div>
+        <div id="status-popover-body" class="status-popover-body" aria-live="polite"></div>
+      </div>
+    </div>
+    <button id="btn-logout" class="btn btn-quiet btn-with-icon btn-logout topbar-desktop-only" type="button" data-i18n-title="action.logoutTitle" data-i18n-aria-label="action.logoutTitle" title="Sign out of this session" aria-label="Sign out of this session"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg><span data-i18n="action.logout">Sign out</span></button>
+    <div class="mobile-more-wrap" id="mobile-more-wrap">
+      <button id="btn-mobile-more" class="btn btn-ghost btn-with-icon" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="mobile-more-menu" data-i18n-aria-label="action.moreMenu" aria-label="Open more actions menu"><span data-i18n="action.more">More</span><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="5" r="1"/><circle cx="12" cy="12" r="1"/><circle cx="12" cy="19" r="1"/></svg></button>
+      <div id="mobile-more-menu" class="mobile-more-menu" role="menu" hidden>
+        <button id="btn-mobile-lang" class="more-menu-option" type="button" role="menuitem"></button>
+        <button id="btn-mobile-theme" class="more-menu-option" type="button" role="menuitem"></button>
+        <button id="btn-mobile-sources" class="more-menu-option" type="button" role="menuitem" data-i18n="sources.open">Configure VPNGate mirrors</button>
+        <button id="btn-mobile-help" class="more-menu-option" type="button" role="menuitem" data-i18n="help.title">Keyboard shortcuts &amp; status glossary</button>
+        <button id="btn-mobile-logout" class="more-menu-option more-menu-danger" type="button" role="menuitem" data-i18n="action.logout">Sign out</button>
+      </div>
+    </div>
+  </div>
   </div>
 </header>
 
-<main class="layout">
+<main class="layout" id="main-workspace">
   <h1 class="sr-only" data-i18n="page.gateway">ConduitVPN · Gateway</h1>
   <div id="conn-banner" class="conn-banner" hidden role="alert">
     <span id="conn-banner-text"></span>
     <button id="btn-relogin" class="btn btn-xs" type="button" hidden data-i18n="conn.relogin">Sign in again</button>
   </div>
+  <div id="health-banner" class="health-banner" hidden role="status" aria-live="polite">
+    <span id="health-banner-text"></span>
+    <button id="btn-health-logs" class="btn btn-ghost btn-xs" type="button" data-i18n="action.viewLogs">View logs</button>
+  </div>
   <p id="switch-hint" class="switch-hint" hidden role="status" aria-live="polite"></p>
-  <section class="cards" data-i18n-aria-label="gateway.status" aria-label="Gateway status">
-    <div class="card card-scoped">
-      <div class="card-head-row">
-        <div class="card-label" data-i18n="card.node">Current node</div>
-        <select id="overview-group-select" class="input input-compact" data-i18n-aria-label="card.inspectGroup" aria-label="Inspect route group"></select>
+  <section class="overview-grid" data-i18n-aria-label="gateway.status" aria-label="Gateway status">
+    <div id="workspace-group-bar" class="active-group-panel" data-i18n-aria-label="workspace.activeGroup" aria-label="Active route group">
+      <div class="active-group-head">
+        <div class="workspace-bar-left">
+          <label class="workspace-bar-label" for="workspace-group-select" data-i18n="workspace.activeGroup">Active route group</label>
+          <select id="workspace-group-select" class="input input-compact" data-i18n-aria-label="workspace.activeGroup" aria-label="Active route group"></select>
+          <span id="workspace-group-single" class="workspace-group-name" hidden></span>
+          <span id="workspace-group-meta" class="item-badge">—</span>
+        </div>
+        <div class="workspace-bar-actions">
+          <button id="btn-switch-node" class="btn btn-ghost btn-xs" type="button" data-i18n="action.switchNode" data-i18n-title="action.switchNodeTitle" title="Rotate this route group to the next healthy node">Switch node</button>
+          <button id="btn-blacklist-current" class="btn btn-ghost btn-xs btn-danger-ghost" type="button" data-i18n="action.blacklistNode" data-i18n-title="action.blacklistNodeTitle" title="Quarantine this node and fail over">Blacklist</button>
+        </div>
       </div>
-      <div id="c-node" class="card-value mono">—</div>
-      <div id="c-node-sub" class="card-sub mono">—</div>
+      <div class="active-group-metrics">
+        <div class="metric-cell">
+          <div class="card-label" data-i18n="card.node">Current node</div>
+          <div id="c-node" class="card-value mono">—</div>
+          <div id="c-node-sub" class="card-sub mono">—</div>
+        </div>
+        <div class="metric-cell">
+          <div class="card-label" data-i18n="card.egress">Tunnel egress</div>
+          <div id="c-egress" class="card-value mono">—</div>
+          <div id="c-egress-sub" class="card-sub mono">—</div>
+        </div>
+      </div>
     </div>
-    <div class="card card-scoped">
-      <div class="card-head-row">
-        <div class="card-label" data-i18n="card.egress">Tunnel egress</div>
-        <span id="c-egress-group" class="item-badge">—</span>
+    <div class="global-cards cards">
+      <div class="card">
+        <div class="card-head-row">
+          <div class="card-label" data-i18n="card.proxy">Proxy port</div>
+        </div>
+        <div id="c-proxy" class="card-value mono">—</div>
+        <div id="c-proxy-sub" class="card-sub">—</div>
       </div>
-      <div id="c-egress" class="card-value mono">—</div>
-      <div id="c-egress-sub" class="card-sub mono">—</div>
-    </div>
-    <div class="card">
-      <div class="card-head-row">
-        <div class="card-label" data-i18n="card.proxy">Proxy port</div>
-      </div>
-      <div id="c-proxy" class="card-value mono">—</div>
-      <div id="c-proxy-sub" class="card-sub">—</div>
-    </div>
-    <div class="card">
-      <div class="card-head-row">
-        <div class="card-label" data-i18n="card.uptime">Uptime</div>
-      </div>
-      <div id="c-uptime" class="card-value mono">—</div>
-      <div class="card-sub card-sub-action">
-        <span id="c-blacklist">—</span>
-        <button id="btn-blacklist" class="btn btn-ghost btn-card-manage" type="button" data-i18n-title="blacklist.open" data-i18n-aria-label="blacklist.open" title="Manage blacklist" aria-label="Manage blacklist"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg><span data-i18n="blacklist.manageBtn">Manage</span></button>
+      <div class="card">
+        <div class="card-head-row">
+          <div class="card-label" data-i18n="card.uptime">Uptime</div>
+        </div>
+        <div id="c-uptime" class="card-value mono">—</div>
+        <div id="c-uptime-sub" class="card-sub">—</div>
       </div>
     </div>
   </section>
@@ -101,16 +138,20 @@
           <span id="groups-summary" class="card-sub mono">0</span>
         </div>
         <div class="panel-actions">
-          <button id="btn-group-add" class="btn btn-ghost" type="button" data-i18n="groups.add">Add route group</button>
+          <button id="btn-quick-route-toggle" class="btn btn-quiet btn-xs" type="button" aria-expanded="false" aria-controls="quick-route-drawer" data-i18n="action.quickRoute">Quick route</button>
+          <button id="btn-group-add" class="btn btn-ghost btn-with-icon" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span data-i18n="groups.add">Add route group</span></button>
         </div>
       </div>
-      <div class="quick-route-bar" data-i18n-aria-label="route.section" aria-label="Quick route switch">
+      <div id="quick-route-drawer" class="quick-route-bar" data-i18n-aria-label="route.section" aria-label="Quick route switch" hidden>
         <div class="quick-route-head">
           <div class="quick-route-label-wrap">
             <span class="field-label" data-i18n="route.quickTarget">Quick routing</span>
-            <select id="quick-route-group" class="input input-compact" data-i18n-aria-label="route.quickTarget" aria-label="Quick routing group"></select>
+            <span id="quick-route-group-label" class="item-badge">—</span>
           </div>
-          <span id="route-status" class="card-sub mono" data-i18n="route.autoDetail">Smart automatic configuration</span>
+          <div class="quick-route-head-right">
+            <span id="route-status" class="card-sub mono" data-i18n="route.autoDetail">Smart automatic configuration</span>
+            <button id="btn-quick-route-close" class="btn btn-ghost btn-icon btn-xs" type="button" data-i18n-title="action.close" data-i18n-aria-label="action.close" title="Close" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+          </div>
         </div>
         <div class="route-body">
           <div class="seg" id="route-seg" role="radiogroup" data-i18n-aria-label="route.section" aria-label="Routing mode">
@@ -126,7 +167,7 @@
             <input id="route-node-filter" class="input inline-filter-input" type="search" data-i18n-placeholder="nodes.filterNodes" data-i18n-aria-label="nodes.filterNodes" aria-label="Filter nodes" placeholder="Filter nodes…" autocomplete="off">
             <select id="route-node" class="input input-wide" data-i18n-aria-label="route.selectNode" aria-label="Select a node"><option value="" data-i18n="route.selectNode">Select a node...</option></select>
           </div>
-          <button id="btn-route-apply" class="btn btn-ghost" type="button" data-i18n="action.apply">Apply</button>
+          <button id="btn-route-apply" class="btn" type="button" hidden data-i18n="action.apply">Apply</button>
           <button id="btn-route-reset" class="btn btn-ghost" type="button" hidden data-i18n="action.reset">Reset</button>
           <span id="route-msg" class="route-msg" aria-live="polite"></span>
         </div>
@@ -156,7 +197,7 @@
           <span id="inbounds-summary" class="card-sub mono">0 / 0</span>
         </div>
         <div class="panel-actions">
-          <button id="btn-inbound-add" class="btn" type="button" data-i18n="inbounds.add">Add port</button>
+          <button id="btn-inbound-add" class="btn btn-with-icon" type="button"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 5v14M5 12h14"/></svg><span data-i18n="inbounds.add">Add port</span></button>
         </div>
       </div>
       <div class="table-wrap manage-table-wrap">
@@ -183,21 +224,24 @@
       <div class="panel-head">
         <div class="panel-title-group">
           <h2 data-i18n="latency.section">Live latency</h2>
-          <select id="latency-group-select" class="input input-compact" data-i18n-aria-label="card.inspectGroup" aria-label="Inspect route group"></select>
+          <span id="latency-group-badge" class="item-badge" hidden>—</span>
         </div>
         <span id="lat-summary" class="card-sub mono">—</span>
       </div>
-      <div class="chart-wrap"><canvas id="lat-chart" height="150" role="img" data-i18n-aria-label="latency.section" aria-label="Live latency"></canvas></div>
+      <div class="chart-wrap"><canvas id="lat-chart" height="150" role="img" aria-describedby="lat-summary" data-i18n-aria-label="latency.section" aria-label="Live latency"></canvas></div>
     </section>
     <section class="panel" data-i18n-aria-label="nodes.section" aria-label="Nodes">
       <div class="panel-head">
         <div class="panel-title-group">
           <h2 data-i18n="nodes.section">Nodes</h2>
-          <div class="lock-target-wrap">
-            <label class="field-label lock-target-label" for="lock-target-group" data-i18n="nodes.lockTarget">Lock to</label>
-            <select id="lock-target-group" class="input input-compact" data-i18n-aria-label="nodes.lockTarget" aria-label="Lock target route group"></select>
+          <div class="lock-target-wrap" id="lock-target-wrap">
+            <span class="lock-target-pill" id="lock-target-pill"><span data-i18n="nodes.lockingTo">Locking to</span>: <strong id="lock-target-name">—</strong></span>
+            <span id="lock-target-warn" class="lock-diverged-badge" hidden data-i18n="nodes.lockDiverged">Target differs from active group</span>
+            <button id="btn-lock-target-override" class="btn btn-quiet btn-xs" type="button" hidden data-i18n="action.changeTarget">Change</button>
+            <select id="lock-target-group" class="input input-compact" hidden data-i18n-aria-label="nodes.lockTarget" aria-label="Lock target route group"></select>
+            <button id="btn-lock-target-reset" class="btn btn-ghost btn-xs" type="button" hidden data-i18n="action.resetTarget">Follow active</button>
           </div>
-          <button id="btn-blacklist-nodes" class="btn btn-ghost btn-xs" type="button" data-i18n="blacklist.open">Manage blacklist</button>
+          <button id="btn-blacklist-nodes" class="btn btn-ghost btn-xs btn-with-icon" type="button" data-i18n-title="blacklist.open" data-i18n-aria-label="blacklist.open" title="Manage blacklist" aria-label="Manage blacklist"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/></svg><span data-i18n="blacklist.open">Manage blacklist</span><span id="nodes-blacklist-badge" class="count-pill mono" hidden>0</span></button>
         </div>
         <div class="panel-actions node-filters">
           <input id="node-filter" class="input" type="search" placeholder="Filter..." data-i18n-placeholder="nodes.filter" data-i18n-aria-label="nodes.filter" aria-label="Filter nodes" autocomplete="off">
@@ -214,20 +258,27 @@
           <span id="node-count" class="count mono">0</span>
         </div>
       </div>
+      <div class="node-metric-legend">
+        <span class="card-sub" data-i18n="nodes.metricLegend">Latency: gateway TCP/TLS · Ping: VPNGate ICMP</span>
+      </div>
+      <div id="node-batch-bar" class="batch-bar" hidden>
+        <span id="node-batch-count" class="batch-count">0 selected</span>
+        <div class="batch-actions">
+          <button id="btn-nodes-batch-blacklist" class="btn btn-ghost btn-xs btn-danger-ghost" type="button">Blacklist selected</button>
+          <button id="btn-nodes-batch-clear" class="btn btn-quiet btn-xs" type="button" data-i18n="action.clearSelection">Clear</button>
+        </div>
+      </div>
       <div class="table-wrap node-table-wrap">
         <table id="node-table">
           <thead>
             <tr>
+              <th class="sel-col"><input id="node-select-all" type="checkbox" data-i18n-aria-label="nodes.selectAll" aria-label="Select all visible nodes"></th>
               <th class="num" data-sort="latency" aria-sort="ascending"><button type="button" class="th-sort-btn th-sort-num" data-i18n-title="nodes.latencyHelp" title="Gateway-measured TCP/TLS latency"><span data-i18n="nodes.latency">Latency</span> <span class="sort-hint" aria-hidden="true">↑</span></button></th>
               <th data-sort="country" aria-sort="none"><button type="button" class="th-sort-btn"><span data-i18n="nodes.country">Country / region</span> <span class="sort-hint" aria-hidden="true"></span></button></th>
-              <th data-sort="source" aria-sort="none"><button type="button" class="th-sort-btn"><span data-i18n="nodes.source">Source</span> <span class="sort-hint" aria-hidden="true"></span></button></th>
-              <th data-sort="attrs" aria-sort="none"><button type="button" class="th-sort-btn"><span data-i18n="nodes.attrs">Attributes</span> <span class="sort-hint" aria-hidden="true"></span></button></th>
-              <th data-sort="postal" aria-sort="none"><button type="button" class="th-sort-btn"><span data-i18n="nodes.postal">Postal</span> <span class="sort-hint" aria-hidden="true"></span></button></th>
-              <th data-sort="host" aria-sort="none"><button type="button" class="th-sort-btn"><span data-i18n="nodes.host">Host</span> <span class="sort-hint" aria-hidden="true"></span></button></th>
-              <th data-sort="ip" aria-sort="none"><button type="button" class="th-sort-btn"><span data-i18n="nodes.ip">IP</span> <span class="sort-hint" aria-hidden="true"></span></button></th>
+              <th data-sort="host" aria-sort="none"><button type="button" class="th-sort-btn"><span data-i18n="nodes.hostIp">Host / IP</span> <span class="sort-hint" aria-hidden="true"></span></button></th>
+              <th data-sort="source" aria-sort="none"><button type="button" class="th-sort-btn"><span data-i18n="nodes.sourceRisk">Source &amp; risk</span> <span class="sort-hint" aria-hidden="true"></span></button></th>
               <th data-sort="proto" aria-sort="none"><button type="button" class="th-sort-btn"><span data-i18n="nodes.protocol">Protocol</span> <span class="sort-hint" aria-hidden="true"></span></button></th>
               <th class="num" data-sort="score" aria-sort="none"><button type="button" class="th-sort-btn th-sort-num"><span data-i18n="nodes.score">Score</span> <span class="sort-hint" aria-hidden="true"></span></button></th>
-              <th class="num" data-sort="ping" aria-sort="none"><button type="button" class="th-sort-btn th-sort-num" data-i18n-title="nodes.pingHelp" title="VPNGate-reported ICMP ping"><span data-i18n="nodes.ping">Ping</span> <span class="sort-hint" aria-hidden="true"></span></button></th>
               <th class="act-col" data-i18n="nodes.actions">Actions</th>
             </tr>
           </thead>
@@ -243,12 +294,13 @@
         <h2 data-i18n="logs.section">Logs</h2>
         <div class="panel-actions">
           <input id="log-search" class="input" type="search" data-i18n-placeholder="logs.searchPlaceholder" data-i18n-aria-label="logs.searchPlaceholder" aria-label="Search logs" placeholder="Search logs…" autocomplete="off">
-          <div class="chips" id="log-chips">
+          <div class="chips" id="log-chips" role="group" data-i18n-aria-label="logs.levelFilter" aria-label="Log severity filter">
             <button class="chip active" type="button" data-level="all" aria-pressed="true" data-i18n="logs.all">All</button>
             <button class="chip" type="button" data-level="warn" aria-pressed="false" data-i18n="logs.warn">Warnings</button>
             <button class="chip" type="button" data-level="error" aria-pressed="false" data-i18n="logs.error">Errors</button>
           </div>
           <button id="btn-scroll" class="btn btn-ghost active" type="button" aria-pressed="true" data-i18n="logs.follow" data-i18n-title="logs.followTitle" title="Auto-scroll">Follow</button>
+          <button id="btn-copy-log" class="btn btn-ghost" type="button" data-i18n="action.copyLogs">Copy</button>
           <button id="btn-clear-log" class="btn btn-ghost" type="button" data-i18n="logs.clear">Clear</button>
         </div>
       </div>
@@ -259,7 +311,31 @@
 
 <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="false"></div>
 
-<dialog id="blacklist-dialog" class="dialog" aria-labelledby="blacklist-title"><div class="dialog-head"><div><h2 id="blacklist-title" data-i18n="blacklist.title">Blacklist management</h2><p id="blacklist-progress" class="card-sub mono">—</p></div><button id="btn-blacklist-close" class="btn btn-ghost btn-icon" type="button" data-i18n-title="blacklist.close" data-i18n-aria-label="blacklist.close" title="Close blacklist management" aria-label="Close blacklist management"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button></div><div class="dialog-actions"><button id="btn-blacklist-test" class="btn" type="button" data-i18n="blacklist.test">Test all</button><button id="btn-blacklist-restore" class="btn btn-ghost" type="button" data-i18n="blacklist.restore" disabled>Restore available nodes</button><button id="btn-blacklist-retry" class="btn btn-ghost" type="button" hidden data-i18n="action.retry">Retry</button><span id="blacklist-err" class="source-msg" aria-live="polite"></span></div><div class="table-wrap blacklist-table-wrap" tabindex="0" role="region" data-i18n-aria-label="blacklist.title" aria-label="Blacklist management"><table id="blacklist-table"><thead><tr><th data-i18n="blacklist.host">Host</th><th data-i18n="blacklist.node">Node</th><th data-i18n="blacklist.reason">Blacklist reason</th><th data-i18n="blacklist.time">Blacklisted at</th><th data-i18n="blacklist.result">Verification result</th></tr></thead><tbody></tbody></table></div></dialog>
+<dialog id="blacklist-dialog" class="dialog" aria-labelledby="blacklist-title">
+  <div class="dialog-head">
+    <div>
+      <h2 id="blacklist-title" data-i18n="blacklist.title">Blacklist management</h2>
+      <p id="blacklist-progress" class="card-sub mono">—</p>
+    </div>
+    <button id="btn-blacklist-close" class="btn btn-ghost btn-icon" type="button" data-i18n-title="blacklist.close" data-i18n-aria-label="blacklist.close" title="Close blacklist management" aria-label="Close blacklist management"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+  </div>
+  <div class="dialog-toolbar">
+    <button id="btn-blacklist-test" class="btn" type="button" data-i18n="blacklist.test">Test all</button>
+    <button id="btn-blacklist-restore" class="btn btn-ghost" type="button" data-i18n="blacklist.restore" disabled>Restore available nodes</button>
+    <button id="btn-blacklist-restore-selected" class="btn btn-ghost" type="button" hidden>Restore selected</button>
+    <button id="btn-blacklist-retry" class="btn btn-ghost" type="button" hidden data-i18n="action.retry">Retry</button>
+    <span id="blacklist-err" class="source-msg" aria-live="polite"></span>
+  </div>
+  <div class="table-wrap blacklist-table-wrap" tabindex="0" role="region" data-i18n-aria-label="blacklist.title" aria-label="Blacklist management">
+    <table id="blacklist-table">
+      <thead><tr><th class="sel-col"><input id="blacklist-select-all" type="checkbox" data-i18n-aria-label="nodes.selectAll" aria-label="Select all"></th><th data-i18n="blacklist.host">Host</th><th data-i18n="blacklist.node">Node</th><th data-i18n="blacklist.reason">Blacklist reason</th><th data-i18n="blacklist.time">Blacklisted at</th><th data-i18n="blacklist.result">Verification result</th><th class="act-col" data-i18n="blacklist.actions">Actions</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <div class="dialog-actions">
+    <button id="btn-blacklist-done" class="btn btn-ghost" type="button" data-i18n="action.close">Close</button>
+  </div>
+</dialog>
 
 <dialog id="sources-dialog" class="dialog sources-dialog" aria-labelledby="sources-title">
   <div class="dialog-head">
@@ -284,10 +360,10 @@
     </div>
   </div>
   <div class="dialog-actions sources-actions">
-    <button id="btn-sources-save" class="btn" type="button" data-i18n="sources.save">Save and refresh</button>
+    <span id="sources-save-msg" class="source-msg" aria-live="polite"></span>
     <button id="btn-sources-retry" class="btn btn-ghost" type="button" hidden data-i18n="action.retry">Retry</button>
     <button id="btn-sources-cancel" class="btn btn-ghost" type="button" data-i18n="sources.cancel">Cancel</button>
-    <span id="sources-save-msg" class="source-msg" aria-live="polite"></span>
+    <button id="btn-sources-save" class="btn" type="button" data-i18n="sources.save">Save and refresh</button>
   </div>
 </dialog>
 
@@ -316,15 +392,19 @@
       </label>
     </div>
     <div id="gf-country-wrap" class="field" hidden>
-      <label class="field-label" for="gf-country"><span data-i18n="groups.fieldCountry">Country / region codes (comma-separated)</span><span class="req-mark" aria-hidden="true">*</span></label>
+      <label class="field-label" for="gf-country"><span data-i18n="groups.countrySelectedLabel">Selected country / region codes</span><span class="req-mark" aria-hidden="true">*</span></label>
       <input id="gf-country" class="input input-block mono" type="text" placeholder="JP,SG">
-      <input id="gf-country-filter" class="input input-block" type="search" data-i18n-placeholder="nodes.filterCountries" data-i18n-aria-label="nodes.filterCountries" aria-label="Filter countries" placeholder="Filter countries…" autocomplete="off">
-      <div id="gf-country-chips" class="country-chips"></div>
+      <div class="chip-picker-well">
+        <label class="field-hint chip-picker-label" for="gf-country-filter" data-i18n="groups.countryPickerLabel">Quick pick from available nodes</label>
+        <input id="gf-country-filter" class="input input-block" type="search" data-i18n-placeholder="nodes.filterCountries" data-i18n-aria-label="nodes.filterCountries" aria-label="Filter countries" placeholder="Filter countries…" autocomplete="off">
+        <div id="gf-country-chips" class="country-chips"></div>
+      </div>
     </div>
     <div id="gf-node-wrap" class="field" hidden>
       <label class="field-label" for="gf-node"><span data-i18n="groups.fieldNode">Locked node</span><span class="req-mark" aria-hidden="true">*</span></label>
       <input id="gf-node-filter" class="input input-block" type="search" data-i18n-placeholder="nodes.filterNodes" data-i18n-aria-label="nodes.filterNodes" aria-label="Filter nodes" placeholder="Filter nodes…" autocomplete="off">
       <select id="gf-node" class="input input-block"></select>
+      <span class="field-hint" data-i18n="groups.fixedForeverHint">Fixed IP stays locked to this node and keeps retrying if it goes offline.</span>
     </div>
     <label class="field field-checkbox">
       <span class="check-row"><input id="gf-enabled" type="checkbox" checked><span data-i18n="groups.enabledLabel">Enable this route group tunnel</span></span>
@@ -341,9 +421,9 @@
     </details>
     </div>
     <div class="dialog-actions form-actions">
-      <button id="btn-group-save" class="btn" type="submit" data-i18n="action.save">Save</button>
-      <button id="btn-group-cancel" class="btn btn-ghost" type="button" data-i18n="sources.cancel">Cancel</button>
       <span id="group-form-msg" class="source-msg" aria-live="polite"></span>
+      <button id="btn-group-cancel" class="btn btn-ghost" type="button" data-i18n="sources.cancel">Cancel</button>
+      <button id="btn-group-save" class="btn" type="submit" data-i18n="action.save">Save</button>
     </div>
   </form>
 </dialog>
@@ -475,15 +555,18 @@
         <div id="if-ws-adv" class="field" hidden>
           <label class="field-label" for="if-ws-host" data-i18n="inbounds.fieldWSHost">WebSocket Host (optional)</label>
           <input id="if-ws-host" class="input input-block mono" type="text" placeholder="cdn.example.com">
+          <span class="field-hint" data-i18n="inbounds.wsHostHint">Optional Host header for WebSocket HTTP upgrade (leave empty for default).</span>
         </div>
         <div id="if-hy2-adv" class="field" hidden>
           <label class="field-label" for="if-hy2-obfs" data-i18n="inbounds.fieldObfs">Salamander obfs password (optional)</label>
           <input id="if-hy2-obfs" class="input input-block mono" type="text" autocomplete="off">
+          <span class="field-hint" data-i18n="inbounds.obfsHint">Optional Hysteria2 Salamander obfuscation password shared with clients.</span>
         </div>
         <div id="if-tls-meta" class="proto-section" hidden>
           <label class="field">
             <span class="field-label" data-i18n="inbounds.fieldSNI">TLS SNI / Server name</span>
             <input id="if-sni" class="input input-block mono" type="text" placeholder="conduitvpn.local">
+            <span class="field-hint" data-i18n="inbounds.sniHint">Server Name Indication sent in TLS handshake (matches certificate hostname).</span>
           </label>
           <div class="form-grid">
             <label class="field">
@@ -501,9 +584,9 @@
     </div>
 
     <div class="dialog-actions form-actions">
-      <button id="btn-inbound-save" class="btn" type="submit" data-i18n="action.save">Save</button>
-      <button id="btn-inbound-cancel" class="btn btn-ghost" type="button" data-i18n="sources.cancel">Cancel</button>
       <span id="inbound-form-msg" class="source-msg" aria-live="polite"></span>
+      <button id="btn-inbound-cancel" class="btn btn-ghost" type="button" data-i18n="sources.cancel">Cancel</button>
+      <button id="btn-inbound-save" class="btn" type="submit" data-i18n="action.save">Save</button>
     </div>
   </form>
 </dialog>
@@ -530,15 +613,15 @@
       <button id="btn-share-edit-inbound" class="btn btn-ghost btn-xs" type="button" data-i18n="action.edit">Edit</button>
     </div>
     <p id="share-host-warn" class="inline-notice inline-notice-warn" hidden data-i18n="share.loopbackWarn">Current host is a local loopback address. Replace it with your server's public IP or domain before importing on another device.</p>
-    <p id="share-selfsigned-note" class="inline-notice" hidden data-i18n="share.selfSignedNote">Using auto-generated self-signed TLS certificate; allowInsecure is included in the share link where supported.</p>
     <div id="share-qr-wrap" class="share-qr-wrap" hidden></div>
     <div id="share-uri-list" class="share-uri-list"></div>
     <div id="share-meta" class="source-status share-meta-grid"></div>
+    <p id="share-selfsigned-note" class="share-footnote" hidden data-i18n="share.selfSignedNote">Using auto-generated self-signed TLS certificate; allowInsecure is included in the share link where supported.</p>
   </div>
   <div class="dialog-actions">
+    <span id="share-msg" class="source-msg" aria-live="polite"></span>
     <button id="btn-share-retry" class="btn btn-ghost" type="button" hidden data-i18n="action.retry">Retry</button>
     <button id="btn-share-done" class="btn btn-ghost" type="button" data-i18n="action.close">Close</button>
-    <span id="share-msg" class="source-msg" aria-live="polite"></span>
   </div>
 </dialog>
 
@@ -557,7 +640,41 @@
   </div>
 </dialog>
 
-<footer class="site-footer"><div class="footer-left"><a href="https://github.com/sarices/conduitvpn" target="_blank" rel="noreferrer">GitHub</a><span class="footer-shortcuts" data-i18n="shortcuts.hint">Shortcuts: Alt+1/2/3 switch tabs · Alt+R refresh</span></div><span>Copyright © 2026 ConduitVPN</span></footer>
+<dialog id="help-dialog" class="dialog help-dialog" aria-labelledby="help-dialog-title">
+  <div class="dialog-head">
+    <h2 id="help-dialog-title" data-i18n="help.title">Keyboard shortcuts &amp; status glossary</h2>
+    <button id="btn-help-close" class="btn btn-ghost btn-icon" type="button" data-i18n-title="action.close" data-i18n-aria-label="action.close" title="Close" aria-label="Close"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 6L6 18M6 6l12 12"/></svg></button>
+  </div>
+  <div class="help-body">
+    <input id="help-search" class="input input-block" type="search" data-i18n-placeholder="help.searchPlaceholder" data-i18n-aria-label="help.searchPlaceholder" placeholder="Filter shortcuts or terms…" aria-label="Filter shortcuts or terms" autocomplete="off">
+    <section class="help-section">
+      <h3 data-i18n="help.shortcutsTitle">Keyboard shortcuts</h3>
+      <ul class="help-list">
+        <li data-i18n="help.scTabs">Alt+1 / 2 / 3 — Switch between Routes &amp; Ports, Nodes &amp; Latency, and Logs</li>
+        <li data-i18n="help.scGroups">Alt+[ / ] — Cycle active route group</li>
+        <li data-i18n="help.scSearch">/ — Jump to Nodes and focus the search input (or focus log search on Logs)</li>
+        <li data-i18n="help.scRefresh">Alt+R — Fetch and benchmark VPNGate nodes now</li>
+        <li data-i18n="help.scUndo">Alt+Z — Undo the most recent reversible action toast</li>
+        <li data-i18n="help.scHelp">? — Open this shortcuts and status glossary</li>
+      </ul>
+    </section>
+    <section class="help-section">
+      <h3 data-i18n="help.glossaryTitle">Modes &amp; metrics</h3>
+      <ul class="help-list">
+        <li data-i18n="help.termSmart">Smart — Automatically selects the best non-blacklisted node and fails over on drops.</li>
+        <li data-i18n="help.termCountry">Fixed country / region — Picks and fails over only among nodes matching the selected country codes.</li>
+        <li data-i18n="help.termFixed">Fixed IP — Locks permanently to one node and keeps retrying it if offline (no automatic drift).</li>
+        <li data-i18n="help.termMetrics">Latency vs. Ping — Latency is measured directly from this gateway (TCP/TLS); Ping is reported by VPNGate (ICMP).</li>
+        <li data-i18n="help.termDrifting">Drifting — A tunnel lost health probes and is automatically switching to the next candidate.</li>
+      </ul>
+    </section>
+  </div>
+  <div class="dialog-actions">
+    <button id="btn-help-done" class="btn btn-ghost" type="button" data-i18n="action.close">Close</button>
+  </div>
+</dialog>
+
+<footer class="site-footer"><div class="footer-left"><a href="https://github.com/sarices/conduitvpn" target="_blank" rel="noreferrer">GitHub</a><button id="btn-help" class="btn btn-quiet btn-xs footer-help-btn" type="button" data-i18n-title="help.title" title="Keyboard shortcuts &amp; status glossary" data-i18n="action.help">Help</button><span class="footer-shortcuts" data-i18n="shortcuts.hint">Shortcuts: Alt+1/2/3 tabs · / search · Alt+R refresh · Alt+Z undo · ? help</span></div><span>Copyright © 2026 ConduitVPN</span></footer>
 <script src="./qr.js?v=__VER__"></script>
 <script src="./app.js?v=__VER__"></script>
 </body>

@@ -138,6 +138,7 @@ const (
 )
 
 var ErrBlacklistTestRunning = errors.New("blacklist verification is already running")
+var ErrBlacklistInvalid = errors.New("blacklist host is required")
 
 // BlacklistTestResult is the ephemeral result of one isolated VPN check.
 // Results are intentionally not persisted: a restart requires a fresh check.
@@ -1067,6 +1068,153 @@ func (m *Manager) RestoreAvailableBlacklist() (int, error) {
 	m.blacklist = updated
 	logx.Info("blacklist nodes restored", "count", restored)
 	return restored, nil
+}
+
+func (m *Manager) BlacklistHost(host, reason string) (int, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return 0, ErrBlacklistInvalid
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "manual"
+	}
+	m.mu.Lock()
+	updated := make(map[string]state.BlacklistEntry, len(m.blacklist)+1)
+	for k, v := range m.blacklist {
+		updated[k] = v
+	}
+	updated[host] = state.BlacklistEntry{
+		Reason:   reason,
+		MarkedAt: m.now().UTC().Format(time.RFC3339),
+	}
+	if err := m.store.SaveBlacklist(updated); err != nil {
+		m.mu.Unlock()
+		return 0, err
+	}
+	m.blacklist = updated
+	count := len(m.blacklist)
+	m.mu.Unlock()
+
+	logx.Warn("node manually blacklisted", "host", host, "reason", reason)
+	if m.demo {
+		nodes := m.candidateSnapshot()
+		for _, s := range m.allSlots() {
+			if cur := s.currentNode(); cur != nil && cur.HostName == host && !s.isFixedNode(cur) {
+				s.updateDemoCurrent(nodes)
+			}
+		}
+	} else {
+		for _, s := range m.allSlots() {
+			if !s.isEnabled() {
+				continue
+			}
+			if cur := s.currentNode(); cur != nil && cur.HostName == host && !s.isFixedNode(cur) {
+				s.notifyModeChanged()
+			}
+		}
+	}
+	return count, nil
+}
+
+func (m *Manager) RestoreBlacklistHost(host string) (bool, int, error) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return false, 0, ErrBlacklistInvalid
+	}
+	m.mu.Lock()
+	if m.blacklistTest.Running {
+		m.mu.Unlock()
+		return false, 0, ErrBlacklistTestRunning
+	}
+	if _, exists := m.blacklist[host]; !exists {
+		count := len(m.blacklist)
+		m.mu.Unlock()
+		return false, count, nil
+	}
+	updated := make(map[string]state.BlacklistEntry, len(m.blacklist)-1)
+	for k, v := range m.blacklist {
+		if k != host {
+			updated[k] = v
+		}
+	}
+	if err := m.store.SaveBlacklist(updated); err != nil {
+		m.mu.Unlock()
+		return false, 0, err
+	}
+	m.blacklist = updated
+	count := len(m.blacklist)
+	m.mu.Unlock()
+
+	logx.Info("blacklist node restored", "host", host)
+	if m.demo {
+		nodes := m.candidateSnapshot()
+		for _, s := range m.allSlots() {
+			if s.isEnabled() && s.currentNode() == nil {
+				s.updateDemoCurrent(nodes)
+			}
+		}
+	} else {
+		for _, s := range m.allSlots() {
+			if s.isEnabled() {
+				s.notifyCandidates()
+			}
+		}
+	}
+	return true, count, nil
+}
+
+func (m *Manager) SwitchRouteGroupNode(id string) (RouteGroupSnapshot, error) {
+	id = strings.ToLower(strings.TrimSpace(id))
+	m.slotsMu.RLock()
+	s := m.slots[id]
+	m.slotsMu.RUnlock()
+	if s == nil {
+		return RouteGroupSnapshot{}, ErrRouteGroupNotFound
+	}
+	if !s.isEnabled() {
+		return RouteGroupSnapshot{}, ErrRouteGroupDisabled
+	}
+	mode, _, _ := s.routeConfig()
+	if mode == "fixed" {
+		return RouteGroupSnapshot{}, ErrRouteGroupFixed
+	}
+	nodes := m.candidateSnapshot()
+	if len(nodes) == 0 {
+		if cached, err := m.store.LoadNodes(); err == nil {
+			nodes = cached
+		}
+	}
+	eligible := s.eligibleCandidates(nodes)
+	cur := s.currentNode()
+	if len(eligible) == 0 || (cur != nil && len(eligible) == 1 && eligible[0].HostName == cur.HostName) {
+		return RouteGroupSnapshot{}, ErrNoAlternativeNode
+	}
+	if m.demo {
+		next := eligible[0]
+		if cur != nil {
+			for idx, cand := range eligible {
+				if cand.HostName == cur.HostName {
+					next = eligible[(idx+1)%len(eligible)]
+					break
+				}
+			}
+		}
+		s.mu.Lock()
+		s.current = cloneNode(next)
+		s.target = nil
+		s.state = StateConnected
+		s.stateDetail = next.HostName
+		s.mu.Unlock()
+		logx.Info("demo node switched", "group", s.id, "host", next.HostName)
+		return s.snapshot(), nil
+	}
+	if cur != nil {
+		s.setRotateFrom(cur.HostName)
+	}
+	s.notifyModeChanged()
+	logx.Info("manual node switch requested", "group", s.id)
+	return s.snapshot(), nil
 }
 
 func (m *Manager) verifyBlacklistedNode(ctx context.Context, n *node.Node) error {

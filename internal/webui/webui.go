@@ -152,6 +152,7 @@ func (s *Server) registerAPI() {
 	s.api.HandleFunc("/api/actions/update-nodes", s.apiUpdateNodes)
 	s.api.HandleFunc("/api/actions/test-blacklist", s.apiTestBlacklist)
 	s.api.HandleFunc("/api/actions/restore-available-blacklist", s.apiRestoreAvailableBlacklist)
+	s.api.HandleFunc("/api/actions/restore-blacklist-node", s.apiRestoreBlacklistNode)
 }
 
 func (s *Server) Start() error {
@@ -784,11 +785,34 @@ func (s *Server) apiRouteGroups(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) apiRouteGroupItem(w http.ResponseWriter, r *http.Request) {
-	id := strings.TrimPrefix(r.URL.Path, "/api/route-groups/")
-	if id == "" || strings.Contains(id, "/") {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/route-groups/")
+	if rest == "" {
 		writeAPIError(w, http.StatusNotFound, "route_group_not_found", "route group not found")
 		return
 	}
+	if strings.HasSuffix(rest, "/switch") {
+		id := strings.TrimSuffix(rest, "/switch")
+		if id == "" || strings.Contains(id, "/") {
+			writeAPIError(w, http.StatusNotFound, "route_group_not_found", "route group not found")
+			return
+		}
+		if r.Method != http.MethodPost {
+			writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
+			return
+		}
+		updated, err := s.mgr.SwitchRouteGroupNode(id)
+		if err != nil {
+			s.writeRouteGroupError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, sanitizeRouteGroup(updated))
+		return
+	}
+	if strings.Contains(rest, "/") {
+		writeAPIError(w, http.StatusNotFound, "route_group_not_found", "route group not found")
+		return
+	}
+	id := rest
 	switch r.Method {
 	case http.MethodGet:
 		group, ok := s.mgr.GetRouteGroup(id)
@@ -846,6 +870,12 @@ func (s *Server) writeRouteGroupError(w http.ResponseWriter, err error) {
 		writeAPIError(w, http.StatusBadRequest, "route_group_limit", err.Error())
 	case errors.Is(err, manager.ErrRouteGroupInvalid):
 		writeAPIError(w, http.StatusBadRequest, "route_group_invalid", err.Error())
+	case errors.Is(err, manager.ErrRouteGroupFixed):
+		writeAPIError(w, http.StatusConflict, "route_group_fixed", err.Error())
+	case errors.Is(err, manager.ErrRouteGroupDisabled):
+		writeAPIError(w, http.StatusConflict, "route_group_disabled", err.Error())
+	case errors.Is(err, manager.ErrNoAlternativeNode):
+		writeAPIError(w, http.StatusConflict, "no_alternative_node", err.Error())
 	default:
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", err.Error())
 	}
@@ -974,12 +1004,64 @@ func attachPurity(nodes []*node.Node, cache map[string]purity.Record) []apiNode 
 }
 
 func (s *Server) apiBlacklist(w http.ResponseWriter, r *http.Request) {
-	bl, err := s.store.LoadBlacklist()
-	if err != nil {
-		writeJSON(w, http.StatusOK, map[string]any{})
+	switch r.Method {
+	case http.MethodGet:
+		bl, err := s.store.LoadBlacklist()
+		if err != nil {
+			writeJSON(w, http.StatusOK, map[string]any{})
+			return
+		}
+		writeJSON(w, http.StatusOK, bl)
+	case http.MethodPost:
+		var body struct {
+			Host   string `json:"host"`
+			Reason string `json:"reason"`
+		}
+		if err := decodeJSON(w, r, &body); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid_json", "bad json")
+			return
+		}
+		count, err := s.mgr.BlacklistHost(body.Host, body.Reason)
+		if err != nil {
+			if errors.Is(err, manager.ErrBlacklistInvalid) {
+				writeAPIError(w, http.StatusBadRequest, "blacklist_invalid", err.Error())
+				return
+			}
+			writeAPIError(w, http.StatusInternalServerError, "internal_error", err.Error())
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "host": strings.TrimSpace(body.Host), "blacklist_count": count})
+	default:
+		writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "GET or POST")
+	}
+}
+
+func (s *Server) apiRestoreBlacklistNode(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeAPIError(w, http.StatusMethodNotAllowed, "method_not_allowed", "POST only")
 		return
 	}
-	writeJSON(w, http.StatusOK, bl)
+	var body struct {
+		Host string `json:"host"`
+	}
+	if err := decodeJSON(w, r, &body); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid_json", "bad json")
+		return
+	}
+	restored, count, err := s.mgr.RestoreBlacklistHost(body.Host)
+	if err != nil {
+		if errors.Is(err, manager.ErrBlacklistTestRunning) {
+			writeAPIError(w, http.StatusConflict, "blacklist_test_running", "黑名单验证正在进行")
+			return
+		}
+		if errors.Is(err, manager.ErrBlacklistInvalid) {
+			writeAPIError(w, http.StatusBadRequest, "blacklist_invalid", err.Error())
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restored": restored, "blacklist_count": count})
 }
 
 func (s *Server) apiLogs(w http.ResponseWriter, r *http.Request) {

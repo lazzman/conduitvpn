@@ -22,8 +22,10 @@ function setPill(state) {
 let bootTs = Date.now() / 1000;
 let lastState = null;
 let networkMode = "";
-let activeGroupID = "default";
-let lockTargetGroupID = "default";
+let activeGroupID = (() => {
+  try { return sessionStorage.getItem("conduit-active-group") || "default"; } catch (_) { return "default"; }
+})();
+let lockTargetGroupID = activeGroupID;
 let lockTargetPinned = false;
 let activeViewTab = "gateway";
 let routeGroupsSignature = "";
@@ -185,10 +187,15 @@ function showToast(message, variant = "ok", actionLabel = null, onAction = null)
   region.appendChild(el);
 
   const ttl = actionLabel ? 12000 : (variant === "err" ? 6000 : 3800);
+  const effectiveTtl = actionLabel ? 20000 : ttl;
+  if (actionLabel && actionLabel === window.ConduitI18n.t("action.undo")) {
+    const actEl = el.querySelector(".toast-action");
+    if (actEl) actEl.textContent = window.ConduitI18n.t("action.undoWithKey");
+  }
   let timer = null;
   const startTimer = () => {
     clearTimeout(timer);
-    timer = setTimeout(() => { el.remove(); }, ttl);
+    timer = setTimeout(() => { el.remove(); }, effectiveTtl);
   };
   const pauseTimer = () => clearTimeout(timer);
   el.addEventListener("mouseenter", pauseTimer);
@@ -352,6 +359,7 @@ function setActiveGroupID(nextID) {
   if (activeGroupID === id) return;
   saveCurrentRouteDraft();
   activeGroupID = id;
+  try { sessionStorage.setItem("conduit-active-group", id); } catch (_) {}
   if (!lockTargetPinned) lockTargetGroupID = id;
   syncGroupSelectors();
   restoreRouteDraftForGroup(id);
@@ -372,6 +380,7 @@ function syncGroupSelectors() {
   const prevActive = activeGroupID;
   const prevLock = lockTargetGroupID;
   if (!validIDs.has(activeGroupID)) activeGroupID = list[0].id;
+  try { sessionStorage.setItem("conduit-active-group", activeGroupID); } catch (_) {}
   if (!validIDs.has(lockTargetGroupID)) {
     lockTargetGroupID = activeGroupID;
     lockTargetPinned = false;
@@ -390,6 +399,9 @@ function syncGroupSelectors() {
 
   const sig = list.map((g) => `${g.id}:${g.name || g.id}`).join("|");
   const multiGroup = list.length > 1;
+  let lockOverrideOpen = false;
+  const lockSelEl = $("lock-target-group");
+  if (lockSelEl) lockOverrideOpen = !lockSelEl.hidden;
   const fill = (id, selectedValue, hideWhenSingle = false) => {
     const sel = $(id);
     if (!sel) return;
@@ -408,15 +420,46 @@ function syncGroupSelectors() {
       sel.value = selectedValue;
     }
   };
-  fill("overview-group-select", activeGroupID, true);
-  fill("quick-route-group", activeGroupID, true);
-  fill("latency-group-select", activeGroupID, true);
+  fill("workspace-group-select", activeGroupID, true);
   fill("lock-target-group", lockTargetGroupID, false);
-  const lockWrap = document.querySelector(".lock-target-wrap");
-  if (lockWrap) lockWrap.hidden = !multiGroup;
-
+  const singleNameEl = $("workspace-group-single");
   const inspected = groupByID(activeGroupID) || list[0];
   const label = inspected ? (inspected.name || inspected.id) : window.ConduitI18n.t("groups.defaultName");
+  if (singleNameEl) {
+    singleNameEl.textContent = label;
+    singleNameEl.hidden = multiGroup;
+  }
+  const wsMeta = $("workspace-group-meta");
+  if (wsMeta && inspected) {
+    const st = formatGroupState(inspected);
+    wsMeta.textContent = `${formatGroupPolicy(inspected)} · ${st.text}`;
+  }
+  const quickLabel = $("quick-route-group-label");
+  if (quickLabel) quickLabel.textContent = label;
+  const latBadge = $("latency-group-badge");
+  if (latBadge) {
+    latBadge.textContent = label;
+    latBadge.hidden = !multiGroup;
+  }
+  const nodeBadge = $("c-node-group");
+  if (nodeBadge) {
+    nodeBadge.textContent = label;
+    nodeBadge.hidden = !multiGroup;
+  }
+  const lockWrap = document.querySelector(".lock-target-wrap");
+  if (lockWrap) lockWrap.hidden = !multiGroup;
+  const lockGrp = groupByID(lockTargetGroupID) || inspected;
+  const lockLabel = lockGrp ? (lockGrp.name || lockGrp.id) : label;
+  const lockNameEl = $("lock-target-name");
+  if (lockNameEl) lockNameEl.textContent = lockLabel;
+  const diverged = multiGroup && lockTargetGroupID !== activeGroupID;
+  const lockWarnEl = $("lock-target-warn");
+  if (lockWarnEl) lockWarnEl.hidden = !diverged;
+  const lockChangeBtn = $("btn-lock-target-override");
+  if (lockChangeBtn) lockChangeBtn.hidden = !multiGroup;
+  const lockResetBtn = $("btn-lock-target-reset");
+  if (lockResetBtn) lockResetBtn.hidden = !diverged;
+  if (lockSelEl) lockSelEl.hidden = !(multiGroup && (lockOverrideOpen || diverged));
   const egressBadge = $("c-egress-group");
   if (egressBadge) {
     egressBadge.textContent = label;
@@ -456,6 +499,7 @@ function renderState(snap, { fromNetwork = true } = {}) {
       routeGroupsSignature = nextSig;
       renderRouteGroups();
       renderInbounds();
+      renderTable();
       syncQuickRouteFromGroup(false);
     }
   } else {
@@ -502,7 +546,61 @@ function renderState(snap, { fromNetwork = true } = {}) {
     }
   }
   $("c-uptime").textContent = fmtUptime(snap.uptime_sec);
-  $("c-blacklist").textContent = window.ConduitI18n.t("blacklist.count", { count: snap.blacklist_count || 0 });
+  const uptimeSub = $("c-uptime-sub");
+  if (uptimeSub) {
+    const enabledGroups = routeGroups.filter((g) => g.enabled).length;
+    const totalGroups = routeGroups.length || 1;
+    const modeStr = snap.network_mode || networkMode || "host";
+    uptimeSub.textContent = window.ConduitI18n.t("workspace.runtimeSub", {
+      mode: modeStr,
+      active: enabledGroups,
+      total: totalGroups,
+    });
+    uptimeSub.title = window.ConduitI18n.t(modeStr === "container" ? "workspace.modeContainerTip" : "workspace.modeHostTip");
+  }
+  const blCount = snap.blacklist_count || 0;
+  const blBadge = $("nodes-blacklist-badge");
+  if (blBadge) {
+    blBadge.textContent = String(blCount);
+    blBadge.hidden = blCount === 0;
+  }
+
+  const switchBtn = $("btn-switch-node");
+  if (switchBtn) {
+    const isFixed = Boolean(inspected && inspected.mode === "fixed");
+    const isDisabled = Boolean(inspected && !inspected.enabled);
+    switchBtn.disabled = isFixed || isDisabled;
+    switchBtn.title = isFixed
+      ? window.ConduitI18n.t("workspace.switchNodeFixedHint")
+      : window.ConduitI18n.t("action.switchNodeTitle");
+  }
+  const blCurBtn = $("btn-blacklist-current");
+  if (blCurBtn) {
+    blCurBtn.disabled = !(n && n.host_name);
+  }
+
+  const healthBanner = $("health-banner");
+  const healthText = $("health-banner-text");
+  if (healthBanner && healthText) {
+    if (healthState === "drifting") {
+      const driftingNames = routeGroups.filter((g) => g.enabled && g.state === "drifting").map((g) => g.name || g.id);
+      const groupStr = driftingNames.length ? driftingNames.join(", ") : (inspected ? (inspected.name || inspected.id) : window.ConduitI18n.t("groups.defaultName"));
+      healthText.textContent = window.ConduitI18n.t("health.driftingBanner", { groups: groupStr });
+      healthBanner.classList.add("is-error");
+      healthBanner.hidden = false;
+    } else if (healthState === "degraded") {
+      const detailTxt = computeGatewayHealthDetail();
+      healthText.textContent = window.ConduitI18n.t("health.degradedBanner", { detail: detailTxt || "—" });
+      healthBanner.classList.remove("is-error");
+      healthBanner.hidden = false;
+    } else {
+      healthBanner.hidden = true;
+      healthText.textContent = "";
+    }
+  }
+  if ($("status-popover") && !$("status-popover").hidden) {
+    renderStatusPopover();
+  }
 
   const hint = $("switch-hint");
   if (hint) {
@@ -520,33 +618,392 @@ function renderState(snap, { fromNetwork = true } = {}) {
   }
 }
 
-["overview-group-select", "quick-route-group", "latency-group-select"].forEach((id) => {
-  const el = $(id);
-  if (el) {
-    el.addEventListener("change", (e) => setActiveGroupID(e.target.value));
-  }
-});
-$("lock-target-group").addEventListener("change", (e) => {
-  lockTargetGroupID = e.target.value || "default";
-  lockTargetPinned = lockTargetGroupID !== activeGroupID;
-  renderTable(true);
-});
-$("status-pill").addEventListener("click", () => {
-  if (activeViewTab !== "gateway") setActiveViewTab("gateway");
+const wsSelect = $("workspace-group-select");
+if (wsSelect) wsSelect.addEventListener("change", (e) => setActiveGroupID(e.target.value));
+
+const lockOverrideBtn = $("btn-lock-target-override");
+if (lockOverrideBtn) {
+  lockOverrideBtn.addEventListener("click", () => {
+    const sel = $("lock-target-group");
+    if (!sel) return;
+    sel.hidden = !sel.hidden;
+    if (!sel.hidden) sel.focus();
+  });
+}
+const lockResetBtn = $("btn-lock-target-reset");
+if (lockResetBtn) {
+  lockResetBtn.addEventListener("click", () => {
+    lockTargetGroupID = activeGroupID;
+    lockTargetPinned = false;
+    const sel = $("lock-target-group");
+    if (sel) sel.hidden = true;
+    syncGroupSelectors();
+    renderTable(true);
+  });
+}
+const lockTargetSel = $("lock-target-group");
+if (lockTargetSel) {
+  lockTargetSel.addEventListener("change", (e) => {
+    lockTargetGroupID = e.target.value || "default";
+    lockTargetPinned = lockTargetGroupID !== activeGroupID;
+    if (!lockTargetPinned) lockTargetSel.hidden = true;
+    syncGroupSelectors();
+    renderTable(true);
+  });
+}
+
+function renderStatusPopover() {
+  const body = $("status-popover-body");
+  if (!body) return;
+  body.replaceChildren();
   const detail = computeGatewayHealthDetail();
-  if (detail) {
-    showToast(window.ConduitI18n.t("status.degradedTip", { detail }), "warn");
-  } else {
-    const st = $("status-text").textContent || "IDLE";
-    const activePorts = inbounds.filter((item) => item.status === "listening").length;
-    showToast(window.ConduitI18n.t("status.healthyTip", { state: st, active: activePorts, total: inbounds.length }), "ok");
+  if (!detail) {
+    const okLine = document.createElement("div");
+    okLine.textContent = window.ConduitI18n.t("health.allHealthy");
+    body.appendChild(okLine);
+  }
+  if (routeGroups.length > 0) {
+    const sec = document.createElement("div");
+    sec.className = "status-popover-group";
+    const title = document.createElement("div");
+    title.className = "status-popover-title";
+    title.textContent = window.ConduitI18n.t("health.groupsLabel");
+    sec.appendChild(title);
+    for (const g of routeGroups) {
+      const row = document.createElement("div");
+      row.className = "status-popover-row";
+      const name = document.createElement("strong");
+      name.textContent = g.name || g.id;
+      const st = formatGroupState(g);
+      const stEl = document.createElement("span");
+      stEl.className = "status-inline" + (st.cls ? " " + st.cls : "");
+      const dot = document.createElement("span");
+      dot.className = "sdot";
+      const txt = document.createElement("span");
+      txt.textContent = st.text;
+      stEl.append(dot, txt);
+      row.append(name, stEl);
+      sec.appendChild(row);
+    }
+    body.appendChild(sec);
+  }
+  if (inbounds.length > 0) {
+    const sec = document.createElement("div");
+    sec.className = "status-popover-group";
+    const title = document.createElement("div");
+    title.className = "status-popover-title";
+    title.textContent = window.ConduitI18n.t("health.portsLabel");
+    sec.appendChild(title);
+    for (const item of inbounds) {
+      const row = document.createElement("div");
+      row.className = "status-popover-row";
+      const name = document.createElement("strong");
+      name.textContent = `${item.name || item.id} (:${item.port})`;
+      const info = inboundStatusInfo(item, groupByID(item.route_group_id));
+      const stEl = document.createElement("span");
+      stEl.className = "status-inline" + (info.cls ? " " + info.cls : "");
+      const dot = document.createElement("span");
+      dot.className = "sdot";
+      const txt = document.createElement("span");
+      txt.textContent = info.text;
+      stEl.append(dot, txt);
+      row.append(name, stEl);
+      sec.appendChild(row);
+    }
+    body.appendChild(sec);
+  }
+}
+
+function setStatusPopoverOpen(open) {
+  const pop = $("status-popover");
+  const pill = $("status-pill");
+  if (!pop || !pill) return;
+  pop.hidden = !open;
+  pill.setAttribute("aria-expanded", String(open));
+  if (open) {
+    renderStatusPopover();
+    requestAnimationFrame(() => pop.focus());
+  }
+}
+
+const statusPopClose = $("btn-status-popover-close");
+if (statusPopClose) {
+  statusPopClose.addEventListener("click", () => {
+    setStatusPopoverOpen(false);
+    $("status-pill")?.focus();
+  });
+}
+
+$("status-pill").addEventListener("click", (e) => {
+  e.stopPropagation();
+  const pop = $("status-popover");
+  if (!pop) return;
+  setStatusPopoverOpen(pop.hidden);
+});
+document.addEventListener("click", (e) => {
+  const pop = $("status-popover");
+  if (pop && !pop.hidden && !e.target.closest(".status-pill-wrap")) {
+    setStatusPopoverOpen(false);
   }
 });
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    const pop = $("status-popover");
+    if (pop && !pop.hidden) {
+      setStatusPopoverOpen(false);
+      $("status-pill")?.focus();
+    }
+  }
+});
+
+const healthLogsBtn = $("btn-health-logs");
+if (healthLogsBtn) {
+  healthLogsBtn.addEventListener("click", () => setActiveViewTab("logs", true));
+}
+
+const logoutBtn = $("btn-logout");
+async function performLogout(triggerBtn) {
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    await fetch("./api/logout", { method: "POST" });
+  } catch (_) {}
+  if (activeEventSource) { activeEventSource.close(); activeEventSource = null; }
+  location.href = "./";
+}
+if (logoutBtn) {
+  logoutBtn.addEventListener("click", () => performLogout(logoutBtn));
+}
+
+function syncMobileMoreMenuLabels() {
+  const langBtn = $("btn-mobile-lang");
+  if (langBtn && window.ConduitI18n) {
+    const cur = window.ConduitI18n.locale ? window.ConduitI18n.locale() : "zh-CN";
+    const names = { "zh-CN": "简体中文", "zh-TW": "繁體中文", "en": "English" };
+    langBtn.textContent = window.ConduitI18n.t("mobile.languageCycle", { name: names[cur] || cur });
+  }
+  const themeBtn = $("btn-mobile-theme");
+  if (themeBtn && window.ConduitTheme) {
+    const curTheme = document.documentElement.dataset.themePref || localStorage.getItem("conduit-theme") || "system";
+    const keyMap = { system: "theme.system", dark: "theme.dark", light: "theme.light" };
+    themeBtn.textContent = window.ConduitI18n.t(keyMap[curTheme] || "theme.system");
+  }
+}
+function setMobileMoreOpen(open) {
+  const menu = $("mobile-more-menu");
+  const btn = $("btn-mobile-more");
+  if (!menu || !btn) return;
+  menu.hidden = !open;
+  btn.setAttribute("aria-expanded", String(open));
+  if (open) syncMobileMoreMenuLabels();
+}
+if ($("btn-mobile-more")) {
+  $("btn-mobile-more").addEventListener("click", (e) => {
+    e.stopPropagation();
+    const menu = $("mobile-more-menu");
+    if (menu) setMobileMoreOpen(menu.hidden);
+  });
+}
+document.addEventListener("click", (e) => {
+  const menu = $("mobile-more-menu");
+  if (menu && !menu.hidden && !e.target.closest(".mobile-more-wrap")) setMobileMoreOpen(false);
+});
+if ($("btn-mobile-lang")) {
+  $("btn-mobile-lang").addEventListener("click", () => {
+    const order = ["zh-CN", "zh-TW", "en"];
+    const cur = window.ConduitI18n.locale ? window.ConduitI18n.locale() : "zh-CN";
+    const next = order[(order.indexOf(cur) + 1) % order.length];
+    const opt = document.querySelector(`.language-option[data-language="${next}"]`);
+    if (opt) opt.click();
+    syncMobileMoreMenuLabels();
+  });
+}
+if ($("btn-mobile-theme")) {
+  $("btn-mobile-theme").addEventListener("click", () => {
+    const order = ["system", "dark", "light"];
+    const cur = localStorage.getItem("conduit-theme") || "system";
+    const next = order[(order.indexOf(cur) + 1) % order.length];
+    const opt = document.querySelector(`.theme-option[data-theme="${next}"]`);
+    if (opt) opt.click();
+    syncMobileMoreMenuLabels();
+  });
+}
+if ($("btn-mobile-sources")) {
+  $("btn-mobile-sources").addEventListener("click", () => { setMobileMoreOpen(false); $("btn-sources")?.click(); });
+}
+if ($("btn-mobile-help")) {
+  $("btn-mobile-help").addEventListener("click", () => { setMobileMoreOpen(false); openHelpDialog(); });
+}
+if ($("btn-mobile-logout")) {
+  $("btn-mobile-logout").addEventListener("click", () => { setMobileMoreOpen(false); performLogout($("btn-mobile-logout")); });
+}
+
+async function switchRouteGroupNode(groupID, triggerBtn) {
+  const grp = groupByID(groupID);
+  const groupName = grp ? (grp.name || grp.id) : groupID;
+  const prevText = triggerBtn ? triggerBtn.textContent : "";
+  if (triggerBtn) {
+    triggerBtn.disabled = true;
+    triggerBtn.textContent = window.ConduitI18n.t("action.switchingNode");
+  }
+  try {
+    const res = await apiFetch(`./api/route-groups/${encodeURIComponent(groupID)}/switch`, { method: "POST" });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(apiErrorText(body, "errors.no_alternative_node"), "err");
+      return;
+    }
+    const snapRes = await apiFetch("./api/state").catch(() => null);
+    if (snapRes && snapRes.ok) {
+      const snap = await snapRes.json().catch(() => null);
+      if (snap) renderState(snap);
+    }
+    await loadRouteGroups();
+    const nextHost = body && body.current_node && body.current_node.host_name;
+    if (nextHost) {
+      showToast(window.ConduitI18n.t("workspace.switchNodeDone", { group: groupName, host: nextHost }), "ok");
+    } else {
+      showToast(window.ConduitI18n.t("workspace.switchNodeRequested", { group: groupName }), "ok");
+    }
+  } catch (_) {
+    showToast(window.ConduitI18n.t("errors.network"), "err");
+  } finally {
+    if (triggerBtn) {
+      triggerBtn.textContent = prevText;
+      if (lastState) renderState(lastState, { fromNetwork: false });
+      else triggerBtn.disabled = false;
+    }
+  }
+}
+
+async function restoreSingleBlacklistNode(host, triggerBtn) {
+  if (!host) return false;
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    const res = await apiFetch("./api/actions/restore-blacklist-node", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ host }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(apiErrorText(body, "blacklist.restoreFailed"), "err");
+      return false;
+    }
+    await Promise.all([
+      $("blacklist-dialog")?.open ? loadBlacklistManager() : Promise.resolve(),
+      apiFetch("./api/state").then((r) => r.ok ? r.json() : null).then((snap) => { if (snap) renderState(snap); }),
+    ]);
+    showToast(window.ConduitI18n.t("blacklist.restoredSingleToast", { host }), "ok");
+    return true;
+  } catch (_) {
+    showToast(window.ConduitI18n.t("errors.network"), "err");
+    return false;
+  } finally {
+    if (triggerBtn) triggerBtn.disabled = false;
+  }
+}
+
+async function blacklistNodeHost(host, triggerBtn, { confirmActive = false } = {}) {
+  if (!host) return;
+  const isActiveLive = routeGroups.some((g) => g.enabled && g.current_node && g.current_node.host_name === host);
+  if (confirmActive || isActiveLive) {
+    const ok = await openConfirmDialog({
+      title: window.ConduitI18n.t("blacklist.confirmTitle", { host }),
+      body: window.ConduitI18n.t("blacklist.confirmBody"),
+      detail: host,
+      confirmLabel: window.ConduitI18n.t("action.blacklistNode"),
+      danger: true,
+    });
+    if (!ok) return;
+  }
+  if (triggerBtn) triggerBtn.disabled = true;
+  try {
+    const res = await apiFetch("./api/blacklist", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ host, reason: "manual" }),
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      showToast(apiErrorText(body, "nodes.blacklistFailed"), "err");
+      return;
+    }
+    const snapRes = await apiFetch("./api/state").catch(() => null);
+    if (snapRes && snapRes.ok) {
+      const snap = await snapRes.json().catch(() => null);
+      if (snap) renderState(snap);
+    }
+    await loadRouteGroups();
+    showToast(window.ConduitI18n.t("nodes.blacklistedToast", { host }), "ok", window.ConduitI18n.t("action.undo"), async () => {
+      await restoreSingleBlacklistNode(host);
+    });
+  } catch (_) {
+    showToast(window.ConduitI18n.t("errors.network"), "err");
+  } finally {
+    if (triggerBtn) triggerBtn.disabled = false;
+  }
+}
+
+const switchNodeBtn = $("btn-switch-node");
+if (switchNodeBtn) {
+  switchNodeBtn.addEventListener("click", () => switchRouteGroupNode(activeGroupID, switchNodeBtn));
+}
+const blacklistCurBtn = $("btn-blacklist-current");
+if (blacklistCurBtn) {
+  blacklistCurBtn.addEventListener("click", () => {
+    const grp = groupByID(activeGroupID);
+    const cur = grp ? grp.current_node : (lastState ? lastState.current_node : null);
+    if (cur && cur.host_name) blacklistNodeHost(cur.host_name, blacklistCurBtn, { confirmActive: true });
+  });
+}
 
 /* ---- blacklist manager ---- */
 let blacklistEntries = {};
 let blacklistTest = { running: false, total: 0, completed: 0, results: [] };
 let blacklistPollTimer = null;
+const selectedBlacklistHosts = new Set();
+const selectedNodeHosts = new Set();
+
+function updateBlacklistSelectionUI() {
+  const btn = $("btn-blacklist-restore-selected");
+  const allCb = $("blacklist-select-all");
+  const hosts = Object.keys(blacklistEntries);
+  for (const h of Array.from(selectedBlacklistHosts)) {
+    if (!blacklistEntries[h]) selectedBlacklistHosts.delete(h);
+  }
+  const count = selectedBlacklistHosts.size;
+  if (btn) {
+    btn.hidden = count === 0;
+    btn.disabled = blacklistTest.running || count === 0;
+    btn.textContent = window.ConduitI18n.t("blacklist.restoreSelected", { count });
+  }
+  if (allCb) {
+    allCb.disabled = hosts.length === 0;
+    allCb.checked = hosts.length > 0 && count === hosts.length;
+    allCb.indeterminate = count > 0 && count < hosts.length;
+  }
+}
+
+function updateNodeSelectionUI(visibleHosts) {
+  const bar = $("node-batch-bar");
+  const cntEl = $("node-batch-count");
+  const blBtn = $("btn-nodes-batch-blacklist");
+  const allCb = $("node-select-all");
+  const validSet = new Set(nodes.map((n) => n.host_name));
+  for (const h of Array.from(selectedNodeHosts)) {
+    if (!validSet.has(h)) selectedNodeHosts.delete(h);
+  }
+  const count = selectedNodeHosts.size;
+  if (bar) bar.hidden = count === 0;
+  if (cntEl) cntEl.textContent = window.ConduitI18n.t("nodes.selectedCount", { count });
+  if (blBtn) blBtn.textContent = window.ConduitI18n.t("nodes.blacklistSelected", { count });
+  if (allCb && Array.isArray(visibleHosts)) {
+    const visSelected = visibleHosts.filter((h) => selectedNodeHosts.has(h)).length;
+    allCb.disabled = visibleHosts.length === 0;
+    allCb.checked = visibleHosts.length > 0 && visSelected === visibleHosts.length;
+    allCb.indeterminate = visSelected > 0 && visSelected < visibleHosts.length;
+  }
+}
 
 function formatBlacklistTime(value) {
   if (!value) return "—";
@@ -566,7 +1023,7 @@ function renderBlacklistManager() {
   const total = blacklistTest.total || entries.length;
   $("blacklist-progress").textContent = blacklistTest.running
     ? window.ConduitI18n.t("blacklist.progressRunning", { completed, total })
-    : (blacklistTest.started_at ? window.ConduitI18n.t("blacklist.progressDone", { completed, total }) : (total ? window.ConduitI18n.t("blacklist.notTested") : window.ConduitI18n.t("blacklist.empty")));
+    : (blacklistTest.started_at ? window.ConduitI18n.t("blacklist.progressDone", { completed, total }) : (total ? window.ConduitI18n.t("blacklist.notTested") : window.ConduitI18n.t("blacklist.quarantinedCount", { count: 0 })));
 
   $("btn-blacklist-test").disabled = blacklistTest.running || entries.length === 0;
   $("btn-blacklist-test").textContent = window.ConduitI18n.t(blacklistTest.running ? "blacklist.testing" : "blacklist.test");
@@ -577,11 +1034,12 @@ function renderBlacklistManager() {
   if (entries.length === 0) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
-    td.colSpan = 5;
+    td.colSpan = 7;
     td.className = "empty-note";
-    td.textContent = window.ConduitI18n.t("blacklist.empty");
+    td.textContent = window.ConduitI18n.t("blacklist.emptyDetail");
     tr.appendChild(td);
     tbody.appendChild(tr);
+    updateBlacklistSelectionUI();
     return;
   }
   const cell = (className, value, title = "", labelKey = "") => {
@@ -594,6 +1052,19 @@ function renderBlacklistManager() {
   };
   for (const [host, entry] of entries) {
     const tr = document.createElement("tr");
+    const selTd = document.createElement("td");
+    selTd.className = "sel-col";
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = selectedBlacklistHosts.has(host);
+    cb.setAttribute("aria-label", window.ConduitI18n.t("nodes.selectRow", { host }));
+    cb.addEventListener("change", () => {
+      if (cb.checked) selectedBlacklistHosts.add(host);
+      else selectedBlacklistHosts.delete(host);
+      updateBlacklistSelectionUI();
+    });
+    selTd.appendChild(cb);
+    tr.appendChild(selTd);
     const n = nodeByHost.get(host);
     const nodeText = n
       ? `${countryRegionName(n.country_short, n.country_long) || "—"} · ${n.ip || "—"}`
@@ -606,8 +1077,19 @@ function renderBlacklistManager() {
     tr.appendChild(cell("", entry.reason || "—", entry.reason || "", "blacklist.reason"));
     tr.appendChild(cell("mono", formatBlacklistTime(entry.marked_at), "", "blacklist.time"));
     tr.appendChild(cell(`blacklist-result ${result.status}`, detail, detail, "blacklist.result"));
+    const actTd = document.createElement("td");
+    actTd.className = "act-col";
+    const restoreOneBtn = document.createElement("button");
+    restoreOneBtn.type = "button";
+    restoreOneBtn.className = "btn btn-ghost btn-xs";
+    restoreOneBtn.textContent = window.ConduitI18n.t("action.restoreNode");
+    restoreOneBtn.disabled = blacklistTest.running;
+    restoreOneBtn.addEventListener("click", () => restoreSingleBlacklistNode(host, restoreOneBtn));
+    actTd.appendChild(restoreOneBtn);
+    tr.appendChild(actTd);
     tbody.appendChild(tr);
   }
+  updateBlacklistSelectionUI();
 }
 
 async function loadBlacklistManager() {
@@ -648,11 +1130,44 @@ function openBlacklistDialog() {
   });
   loadBlacklistManager();
 }
-$("btn-blacklist").addEventListener("click", openBlacklistDialog);
+if ($("btn-blacklist")) $("btn-blacklist").addEventListener("click", openBlacklistDialog);
 if ($("btn-blacklist-nodes")) $("btn-blacklist-nodes").addEventListener("click", openBlacklistDialog);
 $("btn-blacklist-retry").addEventListener("click", loadBlacklistManager);
 
 $("btn-blacklist-close").addEventListener("click", () => $("blacklist-dialog").close());
+if ($("btn-blacklist-done")) $("btn-blacklist-done").addEventListener("click", () => $("blacklist-dialog").close());
+if ($("blacklist-select-all")) {
+  $("blacklist-select-all").addEventListener("change", (e) => {
+    if (e.target.checked) Object.keys(blacklistEntries).forEach((h) => selectedBlacklistHosts.add(h));
+    else selectedBlacklistHosts.clear();
+    renderBlacklistManager();
+  });
+}
+if ($("btn-blacklist-restore-selected")) {
+  $("btn-blacklist-restore-selected").addEventListener("click", async () => {
+    const hosts = Array.from(selectedBlacklistHosts);
+    if (hosts.length === 0) return;
+    const btn = $("btn-blacklist-restore-selected");
+    btn.disabled = true;
+    let restoredCount = 0;
+    for (const host of hosts) {
+      try {
+        const r = await apiFetch("./api/actions/restore-blacklist-node", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ host }),
+        });
+        if (r.ok) { restoredCount++; selectedBlacklistHosts.delete(host); }
+      } catch (_) {}
+    }
+    await Promise.all([
+      loadBlacklistManager(),
+      apiFetch("./api/state").then((r) => r.ok ? r.json() : null).then((snap) => { if (snap) renderState(snap); }),
+    ]);
+    if (restoredCount > 0) showToast(window.ConduitI18n.t("blacklist.restoredBatchToast", { count: restoredCount }), "ok");
+    btn.disabled = false;
+  });
+}
 $("blacklist-dialog").addEventListener("close", () => {
   clearTimeout(blacklistPollTimer);
   blacklistPollTimer = null;
@@ -1266,7 +1781,7 @@ function renderTable(force = false) {
   if (rows.length === 0) {
     const tr = document.createElement("tr");
     const td = document.createElement("td");
-    td.colSpan = 11;
+    td.colSpan = 8;
     td.className = "empty-note";
     const wrap = document.createElement("div");
     wrap.className = "empty-state-row";
@@ -1292,10 +1807,13 @@ function renderTable(force = false) {
     td.appendChild(wrap);
     tr.appendChild(td);
     tbody.appendChild(tr);
+    updateNodeSelectionUI([]);
     return;
   }
 
+  const visibleHosts = [];
   for (const n of rows) {
+    if (n.host_name) visibleHosts.push(n.host_name);
     const lat = n.tested && n.latency_ms > 0 ? n.latency_ms + "ms" : "—";
     const latCls = n.tested && n.latency_ms > 0
       ? (n.latency_ms < 200 ? "lat-ok" : n.latency_ms < 500 ? "lat-mid" : "lat-dead")
@@ -1320,8 +1838,34 @@ function renderTable(force = false) {
       if (labelKey) td.dataset.label = window.ConduitI18n.t(labelKey);
       return td;
     };
-    tr.appendChild(cell("num cell-latency " + latCls, lat, "", "nodes.latency"));
-    const countryCell = cell("country-cell cell-primary", "", countryTitle, "nodes.country");
+    const selTd = document.createElement("td");
+    selTd.className = "sel-col";
+    const rowCb = document.createElement("input");
+    rowCb.type = "checkbox";
+    rowCb.className = "node-row-cb";
+    rowCb.dataset.host = n.host_name || "";
+    rowCb.checked = selectedNodeHosts.has(n.host_name || "");
+    rowCb.setAttribute("aria-label", window.ConduitI18n.t("nodes.selectRow", { host: n.host_name || "" }));
+    selTd.appendChild(rowCb);
+    tr.appendChild(selTd);
+    const pingTxt = n.ping != null && n.ping !== "" && Number(n.ping) > 0 ? `${n.ping}ms` : "—";
+    const latCell = cell("num cell-latency " + latCls, "", `${window.ConduitI18n.t("nodes.latency")}: ${lat} · ${window.ConduitI18n.t("nodes.ping")}: ${pingTxt}`, "nodes.latency");
+    const latStack = document.createElement("div");
+    latStack.className = "cell-stack";
+    const latMain = document.createElement("span");
+    latMain.textContent = lat;
+    const latSub = document.createElement("span");
+    latSub.className = "cell-sub-meta mono";
+    latSub.textContent = `Ping ${pingTxt}`;
+    latStack.append(latMain, latSub);
+    latCell.appendChild(latStack);
+    tr.appendChild(latCell);
+
+    const postal = (p && (p.postal || p.city)) || "";
+    const locTitle = [countryTitle, p && p.city, p && p.region, p && p.postal].filter(Boolean).join(" · ");
+    const countryCell = cell("country-cell", "", locTitle || countryTitle, "nodes.country");
+    const countryStack = document.createElement("div");
+    countryStack.className = "cell-stack";
     const countryVal = document.createElement("span");
     countryVal.className = "country-val";
     const code = document.createElement("span");
@@ -1331,62 +1875,76 @@ function renderTable(force = false) {
     countryName.className = "country-name";
     countryName.textContent = country;
     countryVal.append(code, countryName);
+    countryStack.appendChild(countryVal);
+    if (postal) {
+      const postEl = document.createElement("span");
+      postEl.className = "cell-sub-meta mono";
+      postEl.textContent = postal;
+      countryStack.appendChild(postEl);
+    }
+    countryCell.appendChild(countryStack);
+    tr.appendChild(countryCell);
+
+    const hostIpCell = cell("host-cell cell-primary", "", `${n.host_name || ""} · ${n.ip || ""}`, "nodes.hostIp");
+    const hostStack = document.createElement("div");
+    hostStack.className = "cell-stack";
+    const hostLine = document.createElement("span");
+    hostLine.className = "country-val";
+    const hostNameSpan = document.createElement("strong");
+    hostNameSpan.textContent = n.host_name || "—";
+    hostLine.appendChild(hostNameSpan);
     if (isCurrent) {
       const badge = document.createElement("span");
       badge.className = "node-state-badge is-ok";
       badge.textContent = window.ConduitI18n.t("nodes.currentBadge");
-      countryVal.appendChild(badge);
+      hostLine.appendChild(badge);
     }
     if (isLocked) {
       const badge = document.createElement("span");
       badge.className = "node-state-badge is-lock";
       badge.textContent = window.ConduitI18n.t("nodes.lockedBadge");
-      countryVal.appendChild(badge);
+      hostLine.appendChild(badge);
     }
-    countryCell.appendChild(countryVal);
-    tr.appendChild(countryCell);
+    const ipSub = document.createElement("span");
+    ipSub.className = "cell-sub-meta mono";
+    ipSub.textContent = n.ip || "—";
+    hostStack.append(hostLine, ipSub);
+    hostIpCell.appendChild(hostStack);
+    tr.appendChild(hostIpCell);
 
     const src = sourceKey(n);
-    const sourceCell = cell("source-cell", "", src, "nodes.source");
-    if (!p || p.status === "pending") {
-      sourceCell.textContent = window.ConduitI18n.t("nodes.purityPending");
-      sourceCell.classList.add("purity-pending");
-    } else if (p.status === "error") {
-      sourceCell.textContent = window.ConduitI18n.t("nodes.purityError");
-      sourceCell.classList.add("purity-error");
-    } else {
-      sourceCell.textContent = sourceLabel(src);
-      if (p.hosting || src === "hosting") sourceCell.classList.add("source-hosting");
-      else if (src === "isp") sourceCell.classList.add("source-isp");
-    }
-    tr.appendChild(sourceCell);
-
-    const attrsCell = cell("attrs-cell", "", "", "nodes.attrs");
     const labels = attrList(n);
-    if (labels.length === 0) {
-      attrsCell.textContent = "—";
+    const sourceRiskCell = cell("source-risk-cell", "", src, "nodes.sourceRisk");
+    const riskWrap = document.createElement("div");
+    riskWrap.className = "attr-tags";
+    const srcBadge = document.createElement("span");
+    if (!p || p.status === "pending") {
+      srcBadge.className = "purity-pending";
+      srcBadge.textContent = window.ConduitI18n.t("nodes.purityPending");
+    } else if (p.status === "error") {
+      srcBadge.className = "purity-error";
+      srcBadge.textContent = window.ConduitI18n.t("nodes.purityError");
     } else {
-      const tagWrap = document.createElement("div");
-      tagWrap.className = "attr-tags";
-      labels.forEach((a) => {
-        const tag = document.createElement("span");
-        tag.className = "attr-tag" + (a === "hosting" || a === "vpn" ? " attr-" + a : "");
-        tag.textContent = attrLabel(a);
-        tagWrap.appendChild(tag);
-      });
-      attrsCell.appendChild(tagWrap);
+      srcBadge.className = "source-cell" + ((p.hosting || src === "hosting") ? " source-hosting" : (src === "isp" ? " source-isp" : ""));
+      srcBadge.textContent = sourceLabel(src);
     }
-    tr.appendChild(attrsCell);
+    riskWrap.appendChild(srcBadge);
+    labels.forEach((a) => {
+      if (a === "vpn" && labels.length > 1) return;
+      const tag = document.createElement("span");
+      tag.className = "attr-tag attr-" + a;
+      tag.textContent = attrLabel(a);
+      riskWrap.appendChild(tag);
+    });
+    sourceRiskCell.appendChild(riskWrap);
+    tr.appendChild(sourceRiskCell);
 
-    const postal = (p && (p.postal || p.city)) || "—";
-    tr.appendChild(cell("postal-cell", postal, p && p.city ? [p.city, p.region].filter(Boolean).join(", ") : postal, "nodes.postal"));
-    tr.appendChild(cell("host-cell", n.host_name || "", n.host_name || "", "nodes.host"));
-    tr.appendChild(cell("ip-cell", n.ip || "", n.ip || "", "nodes.ip"));
-    tr.appendChild(cell("proto-cell", n.remote_proto || "udp", "", "nodes.protocol"));
+    const protoDisplay = n.remote_port ? `${(n.remote_proto || "udp").toUpperCase()} :${n.remote_port}` : (n.remote_proto || "udp").toUpperCase();
+    tr.appendChild(cell("proto-cell mono", protoDisplay, protoDisplay, "nodes.protocol"));
     tr.appendChild(cell("num", formatCompactScore(n.score), n.score != null ? String(n.score) : "", "nodes.score"));
-    const pingTxt = n.ping != null && n.ping !== "" && Number(n.ping) > 0 ? `${n.ping}ms` : "—";
-    tr.appendChild(cell("num", pingTxt, "", "nodes.ping"));
     const action = cell("act-col", "");
+    const actWrap = document.createElement("div");
+    actWrap.className = "node-row-actions";
     const lock = document.createElement("button");
     lock.type = "button";
     lock.className = isLocked ? "btn btn-ghost active btn-lock" : "btn btn-ghost btn-lock";
@@ -1395,11 +1953,27 @@ function renderTable(force = false) {
     lock.title = isLocked ? window.ConduitI18n.t("nodes.unlockLabel", { host: n.host_name || "" }) : window.ConduitI18n.t("nodes.lockTitle");
     lock.setAttribute("aria-label", window.ConduitI18n.t(isLocked ? "nodes.unlockLabel" : "action.lockLabel", { host: n.host_name || "" }));
     lock.textContent = window.ConduitI18n.t(isLocked ? "nodes.unlock" : "nodes.lock");
-    action.appendChild(lock);
+    const blBtn = document.createElement("button");
+    blBtn.type = "button";
+    blBtn.className = "btn btn-ghost btn-xs btn-danger-ghost btn-node-blacklist";
+    blBtn.dataset.host = n.host_name || "";
+    blBtn.title = window.ConduitI18n.t("action.blacklistNodeTitle");
+    blBtn.textContent = window.ConduitI18n.t("action.blacklistNode");
+    actWrap.append(lock, blBtn);
+    action.appendChild(actWrap);
     tr.appendChild(action);
     tbody.appendChild(tr);
   }
 
+  tbody.querySelectorAll(".node-row-cb").forEach((cb) => {
+    cb.addEventListener("change", () => {
+      const host = cb.dataset.host || "";
+      if (cb.checked) selectedNodeHosts.add(host);
+      else selectedNodeHosts.delete(host);
+      updateNodeSelectionUI(visibleHosts);
+    });
+  });
+  updateNodeSelectionUI(visibleHosts);
   tbody.querySelectorAll(".btn-lock").forEach((btn) => {
     btn.addEventListener("click", () => {
       if (btn.dataset.locked === "true") {
@@ -1408,6 +1982,9 @@ function renderTable(force = false) {
         lockNodeToRouteGroup(btn.dataset.host, lockTargetGroupID);
       }
     });
+  });
+  tbody.querySelectorAll(".btn-node-blacklist").forEach((btn) => {
+    btn.addEventListener("click", () => blacklistNodeHost(btn.dataset.host, btn));
   });
   if (focusedHost) {
     const targetBtn = tbody.querySelector(`.btn-lock[data-host="${CSS.escape(focusedHost)}"]`);
@@ -1543,7 +2120,7 @@ function syncRouteApplyButtonStyle() {
   recomputeRouteDraftDirty();
   const btn = $("btn-route-apply");
   if (btn) {
-    btn.classList.toggle("btn-ghost", !routeDraftDirty);
+    btn.hidden = !routeDraftDirty && !routeApplying;
     if (!routeApplying) btn.disabled = !routeDraftDirty;
   }
   const resetBtn = $("btn-route-reset");
@@ -1969,10 +2546,12 @@ function makeSwitchButton(checked, ariaLabel, onToggle) {
   btn.addEventListener("click", async () => {
     const nextVal = btn.getAttribute("aria-checked") !== "true";
     btn.disabled = true;
+    btn.setAttribute("aria-busy", "true");
     try {
       await onToggle(nextVal);
     } finally {
       btn.disabled = false;
+      btn.removeAttribute("aria-busy");
     }
   });
   return btn;
@@ -2132,12 +2711,19 @@ function patchRouteGroupRow(tr, g) {
   }
   const titleEl = tr.querySelector(".rg-title-text");
   if (titleEl) titleEl.textContent = displayName;
+  if (selectBtn) selectBtn.title = `${displayName} (${g.id})`;
 
   const policyTd = tr.querySelector(".rg-policy-td");
   if (policyTd) {
     const policyText = formatGroupPolicy(g);
-    policyTd.textContent = policyText;
-    policyTd.title = policyText;
+    const pBtn = policyTd.querySelector(".rg-policy-btn");
+    if (pBtn) {
+      pBtn.textContent = policyText;
+      pBtn.title = `${policyText} · ${window.ConduitI18n.t("groups.quickEditTitle")}`;
+    } else {
+      policyTd.textContent = policyText;
+      policyTd.title = policyText;
+    }
   }
 
   const stWrap = tr.querySelector(".rg-state-wrap");
@@ -2164,7 +2750,7 @@ function patchRouteGroupRow(tr, g) {
 
   const portsCount = boundPortCount(g.id);
   const portsTd = tr.querySelector(".rg-ports-td");
-  if (portsTd) portsTd.textContent = String(portsCount);
+  if (portsTd) renderBoundPortsCell(portsTd, g.id, portsCount);
 
   const sw = tr.querySelector(".switch-btn");
   if (sw) {
@@ -2178,21 +2764,20 @@ function patchRouteGroupRow(tr, g) {
   }
 
   const delBtn = tr.querySelector(".rg-del-btn");
-  const lockHint = tr.querySelector(".action-lock-hint");
   if (delBtn) {
     delBtn.setAttribute("aria-label", window.ConduitI18n.t("action.deleteLabel", { name: displayName }));
     if (g.id === "default") {
+      delBtn.hidden = true;
       delBtn.disabled = true;
       delBtn.title = window.ConduitI18n.t("groups.protectedHint");
-      if (lockHint) { lockHint.hidden = false; lockHint.textContent = window.ConduitI18n.t("groups.protectedShort"); }
     } else if (portsCount > 0) {
+      delBtn.hidden = false;
       delBtn.disabled = true;
       delBtn.title = window.ConduitI18n.t("groups.inUseHint");
-      if (lockHint) { lockHint.hidden = false; lockHint.textContent = window.ConduitI18n.t("groups.inUseShort"); }
     } else {
+      delBtn.hidden = false;
       delBtn.disabled = false;
       delBtn.title = "";
-      if (lockHint) { lockHint.hidden = true; lockHint.textContent = ""; }
     }
   }
 }
@@ -2234,10 +2819,8 @@ function buildRouteGroupRow(tr, g) {
   viewBadge.textContent = window.ConduitI18n.t("groups.activeBadge");
   viewBadge.hidden = !(isActive && routeGroups.length > 1);
   selectBtn.appendChild(viewBadge);
-  const idLine = document.createElement("span");
-  idLine.className = "item-id";
-  idLine.textContent = g.id;
-  titleWrap.append(selectBtn, idLine);
+  selectBtn.title = `${displayName} (${g.id})`;
+  titleWrap.append(selectBtn);
   nameTd.appendChild(titleWrap);
   tr.appendChild(nameTd);
 
@@ -2245,8 +2828,13 @@ function buildRouteGroupRow(tr, g) {
   policyTd.className = "rg-policy-td";
   policyTd.dataset.label = window.ConduitI18n.t("groups.policy");
   const policyText = formatGroupPolicy(g);
-  policyTd.textContent = policyText;
-  policyTd.title = policyText;
+  const policyBtn = document.createElement("button");
+  policyBtn.type = "button";
+  policyBtn.className = "rg-policy-btn";
+  policyBtn.textContent = policyText;
+  policyBtn.title = `${policyText} · ${window.ConduitI18n.t("groups.quickEditTitle")}`;
+  policyBtn.addEventListener("click", () => openQuickRouteDrawerFor(g.id));
+  policyTd.appendChild(policyBtn);
   tr.appendChild(policyTd);
 
   const stateTd = document.createElement("td");
@@ -2281,7 +2869,7 @@ function buildRouteGroupRow(tr, g) {
   const portsTd = document.createElement("td");
   portsTd.className = "num rg-ports-td";
   portsTd.dataset.label = window.ConduitI18n.t("groups.ports");
-  portsTd.textContent = String(portsCount);
+  renderBoundPortsCell(portsTd, g.id, portsCount);
   tr.appendChild(portsTd);
 
   const switchTd = document.createElement("td");
@@ -2338,11 +2926,6 @@ function buildRouteGroupRow(tr, g) {
   });
   acts.appendChild(editBtn);
 
-  const lockHint = document.createElement("span");
-  lockHint.className = "action-lock-hint";
-  lockHint.hidden = true;
-  acts.appendChild(lockHint);
-
   const delBtn = document.createElement("button");
   delBtn.type = "button";
   delBtn.className = "btn btn-ghost btn-xs btn-danger-ghost rg-del-btn";
@@ -2375,15 +2958,12 @@ function buildRouteGroupRow(tr, g) {
     }
   });
   if (g.id === "default") {
+    delBtn.hidden = true;
     delBtn.disabled = true;
     delBtn.title = window.ConduitI18n.t("groups.protectedHint");
-    lockHint.hidden = false;
-    lockHint.textContent = window.ConduitI18n.t("groups.protectedShort");
   } else if (portsCount > 0) {
     delBtn.disabled = true;
     delBtn.title = window.ConduitI18n.t("groups.inUseHint");
-    lockHint.hidden = false;
-    lockHint.textContent = window.ConduitI18n.t("groups.inUseShort");
   }
   acts.appendChild(delBtn);
   actTd.appendChild(acts);
@@ -2493,11 +3073,15 @@ function patchInboundRow(tr, item) {
   const displayName = item.name || item.id;
   const addr = `${item.listen || "127.0.0.1"}:${item.port}`;
   const grp = groupByID(item.route_group_id);
+  tr.dataset.routeGroupId = item.route_group_id || "default";
   const defaultName = window.ConduitI18n.t("groups.defaultName");
   const grpName = grp ? (grp.name || grp.id) : (item.route_group_id === "default" ? defaultName : (item.route_group_id || defaultName));
 
   const nameEl = tr.querySelector(".inb-name");
-  if (nameEl) nameEl.textContent = displayName;
+  if (nameEl) {
+    nameEl.textContent = displayName;
+    nameEl.title = `${displayName} (${item.id})`;
+  }
 
   const protoTd = tr.querySelector(".inb-proto-td");
   if (protoTd) {
@@ -2562,6 +3146,7 @@ function patchInboundRow(tr, item) {
 function buildInboundRow(tr, item) {
   const displayName = item.name || item.id;
   const addr = `${item.listen || "127.0.0.1"}:${item.port}`;
+  tr.dataset.routeGroupId = item.route_group_id || "default";
 
   const nameTd = document.createElement("td");
   nameTd.className = "cell-primary";
@@ -2570,10 +3155,8 @@ function buildInboundRow(tr, item) {
   const nameEl = document.createElement("strong");
   nameEl.className = "inb-name";
   nameEl.textContent = displayName;
-  const idEl = document.createElement("span");
-  idEl.className = "item-id";
-  idEl.textContent = item.id;
-  titleWrap.append(nameEl, idEl);
+  nameEl.title = `${displayName} (${item.id})`;
+  titleWrap.append(nameEl);
   nameTd.appendChild(titleWrap);
   tr.appendChild(nameTd);
 
@@ -2669,10 +3252,29 @@ function buildInboundRow(tr, item) {
 
   const copyBtn = document.createElement("button");
   copyBtn.type = "button";
-  copyBtn.className = "btn btn-ghost btn-xs inb-copy-btn";
-  copyBtn.textContent = window.ConduitI18n.t("inbounds.copyPrimary");
+  copyBtn.className = "btn btn-ghost btn-with-icon btn-xs inb-copy-btn";
+  const copySvg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+  copySvg.setAttribute("viewBox", "0 0 24 24");
+  copySvg.setAttribute("fill", "none");
+  copySvg.setAttribute("stroke", "currentColor");
+  copySvg.setAttribute("stroke-width", "2");
+  copySvg.setAttribute("stroke-linecap", "round");
+  copySvg.setAttribute("stroke-linejoin", "round");
+  copySvg.setAttribute("aria-hidden", "true");
+  const rect = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+  rect.setAttribute("x", "9");
+  rect.setAttribute("y", "9");
+  rect.setAttribute("width", "13");
+  rect.setAttribute("height", "13");
+  rect.setAttribute("rx", "2");
+  const path = document.createElementNS("http://www.w3.org/2000/svg", "path");
+  path.setAttribute("d", "M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1");
+  copySvg.append(rect, path);
+  const copyLbl = document.createElement("span");
+  copyLbl.textContent = window.ConduitI18n.t("action.copyShort");
+  copyBtn.append(copySvg, copyLbl);
   const canCopy = canQuickCopyInbound(item);
-  if (!canCopy) copyBtn.title = window.ConduitI18n.t("inbounds.copyDisabledHint");
+  copyBtn.title = canCopy ? window.ConduitI18n.t("inbounds.copyPrimary") : window.ConduitI18n.t("inbounds.copyDisabledHint");
   copyBtn.setAttribute("aria-label", window.ConduitI18n.t("inbounds.copyPrimaryLabel", { name: displayName }));
   copyBtn.addEventListener("click", () => copyPrimaryShareURI(item.id, copyBtn));
   acts.appendChild(copyBtn);
@@ -2798,25 +3400,88 @@ async function loadRouteGroups() {
   } catch (_) {}
 }
 
+function highlightBoundPortsForGroup(groupID) {
+  const rows = Array.from(document.querySelectorAll(`#inbounds-table tbody tr[data-route-group-id="${CSS.escape(groupID)}"]`));
+  if (rows.length === 0) return;
+  rows[0].scrollIntoView({ behavior: "smooth", block: "nearest" });
+  rows.forEach((r) => {
+    r.classList.remove("bound-flash");
+    void r.offsetWidth;
+    r.classList.add("bound-flash");
+  });
+}
+
+function renderBoundPortsCell(portsTd, groupID, portsCount) {
+  portsTd.replaceChildren();
+  if (portsCount <= 0) {
+    portsTd.textContent = "0";
+    portsTd.title = "";
+    return;
+  }
+  const boundNames = inbounds
+    .filter((it) => (it.route_group_id || "default") === groupID)
+    .map((it) => `${it.name || it.id} (:${it.port})`);
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "rg-bound-btn mono";
+  btn.textContent = String(portsCount);
+  btn.title = window.ConduitI18n.t("groups.boundPortsTitle", { ports: boundNames.join(", ") });
+  btn.addEventListener("click", () => highlightBoundPortsForGroup(groupID));
+  portsTd.appendChild(btn);
+}
+
+function setQuickRouteDrawerOpen(open) {
+  const drawer = $("quick-route-drawer");
+  const toggle = $("btn-quick-route-toggle");
+  if (!drawer) return;
+  drawer.hidden = !open;
+  if (toggle) toggle.setAttribute("aria-expanded", String(open));
+  if (open) {
+    syncQuickRouteFromGroup(false);
+    syncRouteApplyButtonStyle();
+  }
+}
+
+function openQuickRouteDrawerFor(groupID) {
+  if (groupID && groupID !== activeGroupID) setActiveGroupID(groupID);
+  setQuickRouteDrawerOpen(true);
+  $("quick-route-drawer")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+}
+
+const quickToggleBtn = $("btn-quick-route-toggle");
+if (quickToggleBtn) {
+  quickToggleBtn.addEventListener("click", () => {
+    const drawer = $("quick-route-drawer");
+    if (drawer) setQuickRouteDrawerOpen(drawer.hidden);
+  });
+}
+const quickCloseBtn = $("btn-quick-route-close");
+if (quickCloseBtn) quickCloseBtn.addEventListener("click", () => setQuickRouteDrawerOpen(false));
+
+let inboundsFetchPromise = null;
 async function loadInbounds() {
   if (sessionExpired) return;
-  try {
-    const res = await apiFetch("./api/inbounds");
-    if (!res.ok) return;
-    inbounds = await res.json();
-    renderInbounds();
-    renderRouteGroups();
-    if ($("inbound-dialog")?.open) updateInboundLiveHints();
-    if (lastState) {
-      setPill(computeGatewayHealthState(lastState));
-      const activeCount = inbounds.filter((item) => item.status === "listening").length;
-      $("c-proxy").textContent = `${activeCount} / ${inbounds.length}`;
-      $("c-proxy-sub").textContent = window.ConduitI18n.t("card.proxyMultiSub", {
-        active: activeCount,
-        groups: routeGroups.length || 1,
-      });
-    }
-  } catch (_) {}
+  if (inboundsFetchPromise) return inboundsFetchPromise;
+  inboundsFetchPromise = (async () => {
+    try {
+      const res = await apiFetch("./api/inbounds");
+      if (!res.ok) return;
+      inbounds = await res.json();
+      renderInbounds();
+      renderRouteGroups();
+      if ($("inbound-dialog")?.open) updateInboundLiveHints();
+      if (lastState) {
+        setPill(computeGatewayHealthState(lastState));
+        const activeCount = inbounds.filter((item) => item.status === "listening").length;
+        $("c-proxy").textContent = `${activeCount} / ${inbounds.length}`;
+        $("c-proxy-sub").textContent = window.ConduitI18n.t("card.proxyMultiSub", {
+          active: activeCount,
+          groups: routeGroups.length || 1,
+        });
+      }
+    } catch (_) {}
+  })().finally(() => { inboundsFetchPromise = null; });
+  return inboundsFetchPromise;
 }
 
 /* ---- route group dialog ---- */
@@ -2911,14 +3576,28 @@ $("group-form").addEventListener("submit", async (e) => {
   const mode = $("gf-mode").value;
   const country = mode === "country" ? $("gf-country").value.trim() : "";
   const node = mode === "fixed" ? $("gf-node").value.trim() : "";
+  ["gf-name", "gf-country", "gf-node"].forEach((id) => {
+    const el = $(id);
+    if (el) { el.removeAttribute("aria-invalid"); el.classList.remove("input-error"); }
+  });
+  if (!$("gf-name").value.trim()) {
+    $("gf-name").setAttribute("aria-invalid", "true");
+    $("gf-name").classList.add("input-error");
+    $("gf-name").focus();
+    return;
+  }
 
   if (mode === "country" && !country) {
     setFormMessage(msg, window.ConduitI18n.t("form.countryRequired"), true);
+    $("gf-country").setAttribute("aria-invalid", "true");
+    $("gf-country").classList.add("input-error");
     $("gf-country").focus();
     return;
   }
   if (mode === "fixed" && !node) {
     setFormMessage(msg, window.ConduitI18n.t("form.nodeRequired"), true);
+    $("gf-node").setAttribute("aria-invalid", "true");
+    $("gf-node").classList.add("input-error");
     $("gf-node").focus();
     return;
   }
@@ -3314,8 +3993,14 @@ $("inbound-form").addEventListener("submit", async (e) => {
   const listen = $("if-listen").value.trim();
 
   updateInboundLiveHints();
+  ["if-port", "if-username", "if-mixed-pass"].forEach((id) => {
+    const el = $(id);
+    if (el) { el.removeAttribute("aria-invalid"); el.classList.remove("input-error"); }
+  });
   if (!$("if-port").checkValidity()) {
     setFormMessage(msg, $("if-port").validationMessage, true);
+    $("if-port").setAttribute("aria-invalid", "true");
+    $("if-port").classList.add("input-error");
     $("if-port").focus();
     return;
   }
@@ -3324,7 +4009,10 @@ $("inbound-form").addEventListener("submit", async (e) => {
     const pLen = Array.from($("if-mixed-pass").value).length;
     if (!u || pLen < 16) {
       setFormMessage(msg, window.ConduitI18n.t("inbounds.mixedAuthRequired"), true);
-      (!u ? $("if-username") : $("if-mixed-pass")).focus();
+      const badEl = !u ? $("if-username") : $("if-mixed-pass");
+      badEl.setAttribute("aria-invalid", "true");
+      badEl.classList.add("input-error");
+      badEl.focus();
       return;
     }
   }
@@ -3496,7 +4184,9 @@ function renderShareDialog(item, hostUsed) {
 
   const uris = item.share_uris || {};
   let anyQRTooLong = false;
-  for (const [scheme, uri] of Object.entries(uris)) {
+  const uriEntries = Object.entries(uris);
+  for (let idx = 0; idx < uriEntries.length; idx++) {
+    const [scheme, uri] = uriEntries[idx];
     // Only render scannable QR codes when both listener and share host are externally reachable.
     if (!listenIsLoopback && !hostIsInvalid && qrWrap && window.ConduitQR && typeof window.ConduitQR.renderSVG === "function") {
       const svg = window.ConduitQR.renderSVG(uri, window.ConduitI18n.t("share.qrLabel", { scheme: scheme.toUpperCase() }));
@@ -3522,7 +4212,7 @@ function renderShareDialog(item, hostUsed) {
     label.textContent = scheme.toUpperCase();
     const copyBtn = document.createElement("button");
     copyBtn.type = "button";
-    copyBtn.className = "btn btn-xs share-uri-copy-btn";
+    copyBtn.className = idx === 0 ? "btn btn-xs share-uri-copy-btn" : "btn btn-ghost btn-xs share-uri-copy-btn";
     copyBtn.textContent = window.ConduitI18n.t("action.copy");
     copyBtn.addEventListener("click", async () => {
       try {
@@ -3548,13 +4238,6 @@ function renderShareDialog(item, hostUsed) {
     uriWrap.appendChild(box);
   }
   if (qrWrap) {
-    if (!listenIsLoopback && hostIsInvalid) {
-      const note = document.createElement("div");
-      note.className = "share-qr-note";
-      note.textContent = window.ConduitI18n.t("share.qrUnavailable");
-      qrWrap.appendChild(note);
-      qrWrap.hidden = false;
-    }
     if (anyQRTooLong) {
       const note = document.createElement("div");
       note.className = "share-qr-note";
@@ -3797,7 +4480,9 @@ function drawChart() {
 
   const series = currentLatSeries();
   const vals = series.filter((x) => x != null);
-  const max = Math.max(120, ...vals, 1) * 1.15;
+  const rawMax = Math.max(100, ...vals, 1) * 1.15;
+  const step = rawMax <= 200 ? 50 : 100;
+  const max = Math.ceil(rawMax / step) * step;
   const border = cssVar("--border") || "#1e1e24";
   const accent = cssVar("--accent") || "#0066ff";
   const text2 = cssVar("--text-3") || "#8e8e9c";
@@ -3820,7 +4505,7 @@ function drawChart() {
 
   // baseline at latest non-null value
   const latestSample = series.length ? series[series.length - 1] : null;
-  if (latestSample != null) {
+  if (latestSample != null && vals.length >= 2) {
     const y = pad.top + plotH - (latestSample / max) * plotH;
     ctx.setLineDash([3, 3]);
     ctx.strokeStyle = accent;
@@ -4005,6 +4690,114 @@ $("btn-clear-log").addEventListener("click", () => {
   showToast(window.ConduitI18n.t("logs.clearedToast"), "ok", window.ConduitI18n.t("logs.reload"), () => loadLogs());
 });
 
+const copyLogBtn = $("btn-copy-log");
+if (copyLogBtn) {
+  copyLogBtn.addEventListener("click", async () => {
+    const visible = lastLogs.filter(logMatchesFilters);
+    if (visible.length === 0) {
+      showToast(window.ConduitI18n.t("logs.copyEmpty"), "warn");
+      return;
+    }
+    const lines = visible.map((e) => {
+      const ts = e.ts ? String(e.ts) : "";
+      const lvl = e.lvl ? String(e.lvl).toUpperCase() : "INFO";
+      const extras = Object.entries(e).filter(([k]) => !["ts", "lvl", "msg"].includes(k)).map(([k, v]) => `${k}=${v}`).join(" ");
+      return [ts, lvl, e.msg || "", extras].filter(Boolean).join(" ");
+    }).join("\n");
+    try {
+      await copyText(lines);
+      showToast(window.ConduitI18n.t("logs.copiedToast", { count: visible.length }), "ok");
+    } catch (_) {
+      showToast(window.ConduitI18n.t("share.copyFailed"), "err");
+    }
+  });
+}
+
+function openHelpDialog() {
+  const dlg = $("help-dialog");
+  if (!dlg || dlg.open) return;
+  const search = $("help-search");
+  if (search) { search.value = ""; filterHelpDialog(""); }
+  dlg.showModal();
+}
+function filterHelpDialog(query) {
+  const q = (query || "").trim().toLowerCase();
+  document.querySelectorAll("#help-dialog .help-list li").forEach((li) => {
+    li.hidden = Boolean(q && !li.textContent.toLowerCase().includes(q));
+  });
+}
+if ($("btn-help")) $("btn-help").addEventListener("click", openHelpDialog);
+if ($("btn-help-top")) $("btn-help-top").addEventListener("click", openHelpDialog);
+if ($("help-search")) $("help-search").addEventListener("input", (e) => filterHelpDialog(e.target.value));
+if ($("btn-help-close")) $("btn-help-close").addEventListener("click", () => $("help-dialog")?.close());
+if ($("btn-help-done")) $("btn-help-done").addEventListener("click", () => $("help-dialog")?.close());
+
+if ($("node-select-all")) {
+  $("node-select-all").addEventListener("change", (e) => {
+    const checked = e.target.checked;
+    document.querySelectorAll("#node-table tbody .node-row-cb").forEach((cb) => {
+      const host = cb.dataset.host || "";
+      if (checked) selectedNodeHosts.add(host);
+      else selectedNodeHosts.delete(host);
+    });
+    renderTable(true);
+  });
+}
+if ($("btn-nodes-batch-clear")) {
+  $("btn-nodes-batch-clear").addEventListener("click", () => {
+    selectedNodeHosts.clear();
+    renderTable(true);
+  });
+}
+if ($("btn-nodes-batch-blacklist")) {
+  $("btn-nodes-batch-blacklist").addEventListener("click", async () => {
+    const hosts = Array.from(selectedNodeHosts);
+    if (hosts.length === 0) return;
+    const liveHits = hosts.filter((h) => routeGroups.some((g) => g.enabled && g.current_node && g.current_node.host_name === h));
+    if (liveHits.length > 0) {
+      const ok = await openConfirmDialog({
+        title: window.ConduitI18n.t("blacklist.confirmTitle", { host: liveHits.join(", ") }),
+        body: window.ConduitI18n.t("blacklist.confirmBody"),
+        detail: liveHits.join(", "),
+        confirmLabel: window.ConduitI18n.t("action.blacklistNode"),
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    const btn = $("btn-nodes-batch-blacklist");
+    btn.disabled = true;
+    let done = 0;
+    for (const host of hosts) {
+      try {
+        const r = await apiFetch("./api/blacklist", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ host, reason: "manual" }),
+        });
+        if (r.ok) { done++; selectedNodeHosts.delete(host); }
+      } catch (_) {}
+    }
+    await Promise.all([
+      loadRouteGroups(),
+      apiFetch("./api/state").then((r) => r.ok ? r.json() : null).then((snap) => { if (snap) renderState(snap); }),
+    ]);
+    renderTable(true);
+    if (done > 0) showToast(window.ConduitI18n.t("nodes.blacklistedBatchToast", { count: done }), "ok");
+    btn.disabled = false;
+  });
+}
+
+["gf-name", "gf-country", "gf-node", "if-port", "if-username", "if-mixed-pass"].forEach((id) => {
+  const el = $(id);
+  if (el) el.addEventListener("input", () => { el.removeAttribute("aria-invalid"); el.classList.remove("input-error"); });
+});
+
+document.querySelectorAll("details.advanced-section").forEach((det) => {
+  det.addEventListener("toggle", () => {
+    if (det.open) det.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  });
+});
+
 $("btn-scroll").addEventListener("click", () => {
   follow = !follow;
   $("btn-scroll").classList.toggle("active", follow);
@@ -4049,14 +4842,31 @@ document.addEventListener("keydown", (e) => {
   if (document.querySelector("dialog[open]")) return;
   if (e.target && e.target.closest && e.target.closest("input, textarea, select, [contenteditable]")) return;
   if (!e.altKey && e.key === "/") {
-    if (activeViewTab === "nodes") { e.preventDefault(); $("node-filter")?.focus(); }
-    else if (activeViewTab === "logs") { e.preventDefault(); $("log-search")?.focus(); }
+    e.preventDefault();
+    if (activeViewTab === "logs") {
+      $("log-search")?.focus();
+    } else {
+      if (activeViewTab !== "nodes") setActiveViewTab("nodes", false);
+      requestAnimationFrame(() => $("node-filter")?.focus());
+    }
+    return;
+  }
+  if (!e.altKey && e.key === "?") {
+    e.preventDefault();
+    openHelpDialog();
     return;
   }
   if (!e.altKey) return;
   if (e.code === "Digit1") { e.preventDefault(); setActiveViewTab("gateway", true); }
   else if (e.code === "Digit2") { e.preventDefault(); setActiveViewTab("nodes", true); }
   else if (e.code === "Digit3") { e.preventDefault(); setActiveViewTab("logs", true); }
+  else if ((e.code === "BracketLeft" || e.code === "BracketRight") && routeGroups.length > 1) {
+    e.preventDefault();
+    const idx = routeGroups.findIndex((g) => g.id === activeGroupID);
+    const step = e.code === "BracketRight" ? 1 : -1;
+    const next = routeGroups[(idx + step + routeGroups.length) % routeGroups.length];
+    if (next) setActiveGroupID(next.id);
+  }
   else if (e.code === "KeyR") {
     e.preventDefault();
     $("btn-refresh").click();
