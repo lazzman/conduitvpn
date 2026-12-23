@@ -6,7 +6,7 @@
   <img src="./assets/readme/conduitvpn-hero.svg" width="100%" alt="ConduitVPN turns public VPNGate OpenVPN nodes into a managed proxy gateway with monitored failover.">
 </p>
 
-**ConduitVPN** turns public [VPNGate](https://www.vpngate.net/) OpenVPN nodes into a managed, long-running proxy gateway. It fetches and benchmarks candidates, selects a route, monitors tunnel health, and fails over when a node becomes unusable. The single Go binary exposes HTTP, SOCKS5, an optional hysteria2 inbound gateway, and a live Web management console.
+**ConduitVPN** turns public [VPNGate](https://www.vpngate.net/) OpenVPN nodes into a managed, long-running proxy gateway. It fetches and benchmarks candidates, selects routes, monitors tunnel health, and fails over when a node becomes unusable. It provides up to 32 dynamic HTTP/SOCKS5 (`mixed`), VLESS, VMess, and Hysteria2 inbounds, each bound to one of up to 16 reusable route groups, plus a live Web management console.
 
 It is a clean-room Go rewrite of the GPL-3.0 Python project aimili-vpngate. The implementation uses Go 1.22 and the standard library only.
 
@@ -20,22 +20,21 @@ It is a clean-room Go rewrite of the GPL-3.0 Python project aimili-vpngate. The 
 - **Resilient VPNGate sources** - Configure mirror origins from the management console; the official source is tried first, then mirrors in order, with cached nodes retained during an outage.
 - **Source compatibility** - Accepts current VPNGate CSV variants and avoids broken gzip negotiation on legacy IIS mirrors.
 - **Route control** - Use automatic failover, restrict selection to one or more countries, or keep retrying one fixed node.
-- **One local proxy port** - HTTP and SOCKS5 share port `7928`; DNS, TCP proxy traffic, health checks, and latency measurements use the tunnel route.
-- **Two operating modes** - Full tunnel routing in Docker, or controlled socket routing on Linux and macOS hosts.
+- **Multiple proxy ports** - Manage up to 32 independent inbounds with their own ports and credentials. Each inbound binds to a route group; a `mixed` inbound serves both HTTP and SOCKS5 on its port (`7928` by default).
+- **Two operating modes** - Isolated per-group tunnel routing in Docker, or controlled socket routing on Linux and macOS hosts; neither changes the system default route.
 - **Observable by default** - The authenticated console provides live state, latency samples, node management, and Server-Sent Event logs.
 - **Small operational surface** - A static Go binary, embedded native web UI, JSON state, and no Go module dependencies beyond the standard library.
 
 ## Quick Start
 
-Docker Compose is the recommended production path. It uses full-tunnel container mode and requires a Linux host with Docker Compose v2 and `/dev/net/tun` available.
+Docker Compose is the recommended production path. It uses isolated per-group routing in container mode and requires a Linux host with Docker Compose v2 and `/dev/net/tun` available.
 
 ```bash
-git clone https://github.com/sarices/conduitvpn.git
+git clone https://github.com/lazzman/conduitvpn.git
 cd conduitvpn
-cp .env.example .env
 ```
 
-Set strong values for `UI_PASSWORD` and `LOCAL_PROXY_PASS` in `.env` (at least 16 characters each), then start the gateway:
+Before starting, edit `environment` in `docker-compose.yml`: use non-default usernames and separate random passwords of at least 32 characters for `UI_PASSWORD` and `LOCAL_PROXY_PASS`. Do not commit the file after adding real credentials. Then start the gateway:
 
 ```bash
 docker compose up -d
@@ -48,20 +47,38 @@ The startup log prints the random management path:
 webui listening ... path=/0123456789abcdef01234567/ auth="login required"
 ```
 
-Open that path through your localhost reverse proxy or Cloudflare Tunnel. The Compose file publishes the console and HTTP/SOCKS5 proxy to host loopback only; set `HY2_PORT` and `HY2_PASSWORD` in `.env` when you want the optional public UDP hysteria2 inbound gateway.
+Open that path through your localhost reverse proxy or Cloudflare Tunnel. The Compose example maps several inbound ports (`7928`, `8443`, `8444` TCP and `8445` UDP); they are host-loopback-only by default. Create matching inbounds in the Web UI to use them. To accept remote clients, change only the intended inbound mapping from `127.0.0.1` to `0.0.0.0` after setting the host firewall. Update or add mappings if you choose different inbound ports. `HY2_PORT` remains disabled as a legacy migration setting.
+
+### Multiple inbounds and route groups
+
+The Compose file publishes these example ports; it does **not** automatically create the additional proxy listeners:
+
+| Port | Transport | Example use | Setup |
+| --- | --- | --- | --- |
+| `8787` | TCP | Web console | Configured by `UI_*`; not a proxy inbound |
+| `7928` | TCP | Default HTTP/SOCKS5 (`mixed`) | Seeded by `LOCAL_PROXY_*` only if `inbounds.json` does not exist |
+| `8443` | TCP | VLESS | Create and enable the inbound in the Web UI |
+| `8444` | TCP | VMess **or another** HTTP/SOCKS5 (`mixed`) | Choose one protocol and create the inbound in the Web UI |
+| `8445` | UDP | Hysteria2 | Create and enable the inbound in the Web UI |
+
+Create route groups in the Web UI first if you need different exits (for example, country-restricted groups for Japan and the United States). Then create each inbound with its own protocol, port, credentials, and target route group. Use `0.0.0.0` for the **container-side listen address** so Docker port forwarding can reach it; the host-side `127.0.0.1` mappings still restrict access to the host. Multiple inbounds may share the same route group or use different groups.
+
+`LOCAL_PROXY_*` and `HY2_*` are legacy first-start seeding settings, not lists of proxy ports. Once `inbounds.json` exists, manage listeners through the Web UI; changing these environment values does not replace saved inbounds. Listener settings and route-group bindings persist under `./data`.
+
+For more ports, add matching `HOST_IP:HOST_PORT:CONTAINER_PORT/tcp` or `/udp` entries under Compose `ports` and apply them with `docker compose up -d`. Changing a port in the Web UI alone does not update Docker mappings. These four proxy port mappings are examples, not the product limit; do not use Docker `network_mode: host` for this deployment.
 
 ### Deploy with an LLM
 
 Copy this prompt into an LLM that can operate your server. The GitHub code block provides a copy button. Replace only the bracketed values; do not paste passwords, API tokens, or private keys into the chat.
 
 ```text
-Act as a cautious Linux and Docker production operator. Deploy ConduitVPN from https://github.com/sarices/conduitvpn.git on my Linux server.
+Act as a cautious Linux and Docker production operator. Deploy ConduitVPN from https://github.com/lazzman/conduitvpn.git on my Linux server.
 
 Before making changes, inspect and report the OS, available disk space, Docker Engine version, Docker Compose v2 availability, and whether /dev/net/tun exists. Stop and explain the blocker if Docker Compose v2 or /dev/net/tun is unavailable. Do not install unrelated software, delete existing files, change host routing, expose new public TCP ports, deploy a Cloudflare Worker, or use any cloud credentials unless I explicitly authorize it.
 
-Use [INSTALL_DIR] as the installation directory. If it already exists, inspect it first and do not overwrite non-ConduitVPN data. Clone or update the repository safely, then use its docker-compose.yml and .env.example without weakening their security settings.
+Use [INSTALL_DIR] as the installation directory. If it already exists, inspect it first and do not overwrite non-ConduitVPN data. Clone or update the repository safely, then use its docker-compose.yml without weakening its security settings.
 
-Create .env from .env.example. Keep NETWORK_MODE=container, UI_HOST=0.0.0.0, LOCAL_PROXY_HOST=0.0.0.0, and HY2_PORT=0 unless I explicitly request hysteria2. Generate separate random hexadecimal passwords of at least 32 characters locally for UI_PASSWORD and LOCAL_PROXY_PASS, set non-default UI_USER and LOCAL_PROXY_USER values, and write them only to .env. Never print, log, commit, upload, or return those passwords. Keep the Compose host bindings for TCP 8787 and 7928 on 127.0.0.1; do not change them to 0.0.0.0.
+Keep NETWORK_MODE=container, UI_HOST=0.0.0.0, LOCAL_PROXY_HOST=0.0.0.0, and HY2_PORT=0 unless I explicitly request hysteria2. Replace the sample UI_USER and LOCAL_PROXY_USER values and generate separate random hexadecimal passwords of at least 32 characters for UI_PASSWORD and LOCAL_PROXY_PASS directly in the local docker-compose.yml. Never print, log, commit, upload, or return those passwords. Keep the Compose host bindings for TCP 8787, 7928, 8443, 8444 and UDP 8445 on 127.0.0.1 by default; change only explicitly approved inbound ports to 0.0.0.0. Do not commit the locally edited Compose file after adding real credentials.
 
 Start or update the service with Docker Compose. Verify docker compose ps, inspect recent conduitvpn logs for startup errors, and run curl -fsS http://127.0.0.1:8787/healthz from the server. Extract the random Web UI path from the startup log, but do not disclose any credentials. If the service does not become healthy, diagnose with read-only checks first and stop before any destructive action.
 
@@ -150,7 +167,7 @@ docker run -d --name conduitvpn \
   -e NETWORK_MODE=container \
   -e UI_HOST=0.0.0.0 -e UI_USER=admin -e UI_PASSWORD='a-long-random-password' \
   -e LOCAL_PROXY_HOST=0.0.0.0 -e LOCAL_PROXY_USER=proxy -e LOCAL_PROXY_PASS='another-long-random-password' \
-  ghcr.io/sarices/conduitvpn:latest
+  ghcr.io/lazzman/conduitvpn:latest
 ```
 
 Add `-p 0.0.0.0:7929:7929/udp -e HY2_PORT=7929 -e HY2_PASSWORD='a-third-long-random-password'` to enable hysteria2. Any compatible hysteria2 client can connect to the server IP and UDP port with certificate verification disabled; optional `HY2_OBFS_PASSWORD` enables salamander obfuscation.

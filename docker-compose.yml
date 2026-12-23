@@ -1,11 +1,13 @@
 # ConduitVPN 生产部署（Docker Compose）
-# 用法: cp .env.example .env && 修改密码后 `docker compose up -d`
+# 首次启动前，替换 environment 中的示例用户名和密码。
+# 不要将填入真实凭据后的本地 Compose 文件提交到仓库。
 # 依赖: docker compose v2 + 宿主机 /dev/net/tun 已启用
 services:
   conduitvpn:
-    image: ghcr.io/sarices/conduitvpn:latest
+    image: ghcr.io/lazzman/conduitvpn:latest
     container_name: conduitvpn
     restart: unless-stopped
+    stop_grace_period: 30s
     cap_add:
       - NET_ADMIN
     cap_drop:
@@ -19,9 +21,22 @@ services:
       - /dev/net/tun:/dev/net/tun
     volumes:
       - ./data:/data/conduitvpn
-    env_file:
-      - .env
+    environment:
+      NETWORK_MODE: container
+      UI_HOST: "0.0.0.0"
+      UI_PORT: "8787"
+      UI_USER: "replace-me"
+      UI_PASSWORD: "REPLACE_WITH_A_RANDOM_32_CHARACTER_UI_PASSWORD"
+      LOCAL_PROXY_HOST: "0.0.0.0"
+      LOCAL_PROXY_PORT: "7928"
+      LOCAL_PROXY_USER: "replace-me"
+      LOCAL_PROXY_PASS: "REPLACE_WITH_A_DIFFERENT_RANDOM_32_CHARACTER_PROXY_PASSWORD"
+      HY2_PORT: "0"
     ports:
-      - "127.0.0.1:8787:8787/tcp"    # Cloudflare Tunnel 后端
-      - "127.0.0.1:7928:7928/tcp"    # HTTP/SOCKS5 代理（仅本机回环）
-      - "0.0.0.0:7929:7929/udp"      # hysteria2 入站（可注释关闭）
+      - "127.0.0.1:8787:8787/tcp" # 管理后台，仅宿主机回环
+      - "127.0.0.1:7928:7928/tcp" # HTTP/SOCKS5 代理，仅宿主机回环
+      # 多协议入站示例端口；在 Web UI 创建对应入站后即可使用。
+      # 当前均绑定宿主机回环；确认防火墙策略后，可将指定条目地址改成 0.0.0.0 对外发布。
+      - "127.0.0.1:8443:8443/tcp" # VLESS 示例端口
+      - "127.0.0.1:8444:8444/tcp" # VMess / mixed 示例端口
+      - "127.0.0.1:8445:8445/udp" # Hysteria2 示例端口

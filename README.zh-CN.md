@@ -20,22 +20,21 @@
 - **VPNGate 来源容错**：可在管理后台配置镜像 origin；每轮先尝试官方源，再按顺序尝试镜像，来源暂时不可用时保留现有节点缓存。
 - **来源兼容性**：兼容当前 VPNGate CSV 变体，并规避旧 IIS 镜像异常的 gzip 协商。
 - **路由控制**：支持智能自动漂移、按一个或多个国家地区筛选，以及固定单节点持续重试。
-- **单端口本地代理**：HTTP 和 SOCKS5 共用 `7928`；DNS、TCP 代理流量、健康探测和实时延迟测量均经由隧道。
-- **双网络模式**：Docker 中使用全隧道路由；Linux/macOS 宿主机中使用受控 socket 路由。
+- **多端口代理入站**：最多管理 32 个独立入站，每个入站可配置自己的端口、凭据和绑定路由组；`mixed` 入站在同一端口提供 HTTP 和 SOCKS5（默认端口为 `7928`）。
+- **双网络模式**：Docker 中使用每组独立的隔离隧道路由；Linux/macOS 宿主机中使用受控 socket 路由，均不改写系统默认路由。
 - **可观测性**：认证后的控制台提供实时状态、延迟采样、节点管理和 SSE 日志流。
 - **更小的运维面**：静态 Go 二进制、内嵌原生 Web UI、JSON 状态文件，以及零 Go 第三方依赖。
 
 ## 快速开始
 
-推荐通过 Docker Compose 在生产环境部署。该方案使用全隧道容器模式，需要 Linux 主机、Docker Compose v2，以及可用的 `/dev/net/tun`。
+推荐通过 Docker Compose 在生产环境部署。该方案在容器模式下使用每组独立的隔离路由，需要 Linux 主机、Docker Compose v2，以及可用的 `/dev/net/tun`。
 
 ```bash
-git clone https://github.com/sarices/conduitvpn.git
+git clone https://github.com/lazzman/conduitvpn.git
 cd conduitvpn
-cp .env.example .env
 ```
 
-在 `.env` 中为 `UI_PASSWORD` 和 `LOCAL_PROXY_PASS` 设置至少 16 位的强密码，然后启动网关：
+启动前编辑 `docker-compose.yml` 的 `environment`：将 `UI_USER`、`LOCAL_PROXY_USER` 改为非默认用户名，并为 `UI_PASSWORD` 和 `LOCAL_PROXY_PASS` 分别设置至少 32 位的独立随机密码。填入真实凭据后不要提交该文件，然后启动网关：
 
 ```bash
 docker compose up -d
@@ -48,20 +47,38 @@ docker logs conduitvpn
 webui listening ... path=/0123456789abcdef01234567/ auth="login required"
 ```
 
-通过本机反向代理或 Cloudflare Tunnel 访问该路径。Compose 默认仅将管理后台与 HTTP/SOCKS5 代理发布到宿主机回环地址；如需对外提供 UDP hysteria2 入站，请在 `.env` 设置 `HY2_PORT` 和 `HY2_PASSWORD`。
+通过本机反向代理或 Cloudflare Tunnel 访问该路径。Compose 示例映射了多个入站端口（TCP `7928`、`8443`、`8444`，UDP `8445`），默认均只绑定宿主机回环；在 Web UI 创建对应入站后即可使用。若需接收远端客户端，先配置宿主机防火墙，再仅将目标入站的映射地址从 `127.0.0.1` 改为 `0.0.0.0`。选择其他入站端口时也需同步调整或添加映射。旧迁移变量 `HY2_PORT` 默认关闭。
+
+### 多入站端口与路由组
+
+Compose 发布以下示例端口，但**不会自动创建额外的代理监听器**：
+
+| 端口 | 传输 | 示例用途 | 创建方式 |
+| --- | --- | --- | --- |
+| `8787` | TCP | Web 管理后台 | 通过 `UI_*` 配置，不属于代理入站 |
+| `7928` | TCP | 默认 HTTP/SOCKS5（`mixed`） | 仅在 `inbounds.json` 不存在时从 `LOCAL_PROXY_*` 初始化 |
+| `8443` | TCP | VLESS | 在 Web UI 创建并启用入站 |
+| `8444` | TCP | VMess **或另一个** HTTP/SOCKS5（`mixed`） | 选择其中一种协议，在 Web UI 创建入站 |
+| `8445` | UDP | Hysteria2 | 在 Web UI 创建并启用入站 |
+
+若需要不同出口，先在 Web UI 创建路由组（最多 16 个，例如限制日本、美国节点的两个组），再为每个入站分别设置协议、端口、凭据和目标路由组。**容器内监听地址**应设为 `0.0.0.0`，使 Docker 端口转发能访问它；宿主机端的 `127.0.0.1` 映射仍只允许本机访问。多个入站可以共用一个路由组，也可以分别绑定不同组。
+
+`LOCAL_PROXY_*` 和 `HY2_*` 只是旧配置的首次初始化变量，不是多端口列表。`inbounds.json` 存在后通过 Web UI 管理入站，修改这些环境变量不会覆盖已保存的入站。监听配置和路由组绑定持久化在 `./data` 中。
+
+需要更多端口时，在 Compose `ports` 中增加匹配的 `HOST_IP:HOST_PORT:CONTAINER_PORT/tcp` 或 `/udp` 条目，再执行 `docker compose up -d` 应用。仅在 Web UI 改端口不会同步修改 Docker 映射。这四个代理映射只是示例，产品最多支持 32 个独立入站；此部署不要使用 Docker `network_mode: host`。
 
 ### 让 LLM 协助部署
 
 将以下提示词完整复制给可操作服务器的 LLM。GitHub 代码块右上角提供一键复制；仅替换方括号中的值，不要在对话中粘贴密码、API Token 或私钥。
 
 ```text
-你是一名谨慎的 Linux 与 Docker 生产环境运维工程师。请在我的 Linux 服务器上部署 ConduitVPN，仓库地址为 https://github.com/sarices/conduitvpn.git。
+你是一名谨慎的 Linux 与 Docker 生产环境运维工程师。请在我的 Linux 服务器上部署 ConduitVPN，仓库地址为 https://github.com/lazzman/conduitvpn.git。
 
 执行任何修改前，检查并汇报：操作系统、可用磁盘空间、Docker Engine 版本、Docker Compose v2 是否可用，以及 /dev/net/tun 是否存在。如果 Docker Compose v2 或 /dev/net/tun 不可用，停止操作并说明阻塞原因。除非我明确授权，不要安装无关软件、删除已有文件、修改宿主机路由、开放新的公网 TCP 端口、部署 Cloudflare Worker，或使用任何云端凭据。
 
-使用 [安装目录] 作为部署目录。若该目录已存在，先检查内容；不得覆盖非 ConduitVPN 数据。以安全方式克隆或更新仓库，并使用仓库内的 docker-compose.yml 与 .env.example，不得削弱其中的安全设置。
+使用 [安装目录] 作为部署目录。若该目录已存在，先检查内容；不得覆盖非 ConduitVPN 数据。以安全方式克隆或更新仓库，并使用仓库内的 docker-compose.yml，不得削弱其中的安全设置。
 
-从 .env.example 创建 .env。除非我明确要求启用 hysteria2，否则保持 NETWORK_MODE=container、UI_HOST=0.0.0.0、LOCAL_PROXY_HOST=0.0.0.0 和 HY2_PORT=0。为 UI_PASSWORD 与 LOCAL_PROXY_PASS 分别在服务器本地生成至少 32 位的随机十六进制密码，为 UI_USER 与 LOCAL_PROXY_USER 设置非默认值；密码只能写入 .env，绝不能打印、记录到日志、提交、上传或在回复中返回。保留 Compose 对 TCP 8787 和 7928 的 127.0.0.1 绑定，不得改成 0.0.0.0。
+除非我明确要求启用 hysteria2，否则保持 NETWORK_MODE=container、UI_HOST=0.0.0.0、LOCAL_PROXY_HOST=0.0.0.0 和 HY2_PORT=0。将 docker-compose.yml 中 UI_USER 与 LOCAL_PROXY_USER 改为非默认值，并分别在服务器本地生成至少 32 位的随机十六进制密码填入 UI_PASSWORD 与 LOCAL_PROXY_PASS；密码只能留在服务器本地文件中，绝不能打印、记录到日志、提交、上传或在回复中返回。Compose 中 TCP 8787、7928、8443、8444 和 UDP 8445 默认只绑定 127.0.0.1；只有获准的目标入站才改成 0.0.0.0。填入真实凭据后的 Compose 文件不得提交。
 
 使用 Docker Compose 启动或更新服务。通过 docker compose ps 确认状态，查看近期 conduitvpn 日志是否存在启动错误，并在服务器执行 curl -fsS http://127.0.0.1:8787/healthz。从启动日志提取随机 Web 管理路径，但不得泄露任何凭据。若服务未健康，先使用只读检查诊断；执行任何破坏性操作前必须停止并征求我的确认。
 
@@ -150,7 +167,7 @@ docker run -d --name conduitvpn \
   -e NETWORK_MODE=container \
   -e UI_HOST=0.0.0.0 -e UI_USER=admin -e UI_PASSWORD='a-long-random-password' \
   -e LOCAL_PROXY_HOST=0.0.0.0 -e LOCAL_PROXY_USER=proxy -e LOCAL_PROXY_PASS='another-long-random-password' \
-  ghcr.io/sarices/conduitvpn:latest
+  ghcr.io/lazzman/conduitvpn:latest
 ```
 
 增加 `-p 0.0.0.0:7929:7929/udp -e HY2_PORT=7929 -e HY2_PASSWORD='a-third-long-random-password'` 即可启用 hysteria2。兼容的 hysteria2 客户端使用服务端 IP、UDP 端口和密码连接，并跳过证书验证；可选 `HY2_OBFS_PASSWORD` 启用 salamander 混淆。
